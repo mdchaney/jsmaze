@@ -650,17 +650,18 @@
 				}
 
 				// Sets the "set" for the walls on each side of the
-				// entrance/exit.  Uses an explicit stack so large unicursal
-				// mazes with long wall trees don't overflow the call stack.
+				// entrance/exit.  Uses an explicit stack rather than recursion
+				// because the walk follows the whole outer boundary, which
+				// on a large maze is far deeper than the call stack allows.
 				set_wall_sets() {
 					const find_wall_set = (starting_point, set) => {
-						const stack = [[starting_point, null]];
+						const stack = [starting_point];
 						while (stack.length > 0) {
-							const [pt, orig_wall] = stack.pop();
-							for (const wall of pt.walls) {
-								if (wall !== orig_wall && !wall.is_open() && wall.set === null) {
+							const point = stack.pop();
+							for (const wall of point.walls) {
+								if (!wall.is_open() && wall.set === null) {
 									wall.set = set;
-									stack.push([wall.other_end(pt), wall]);
+									stack.push(wall.other_end(point));
 								}
 							}
 						}
@@ -1665,54 +1666,6 @@
 					wall.open();
 					cells[to].depth = i;
 					cells[to].entry_wall = wall;
-				}
-			};
-
-			// Really inefficient unicursal algorithm.  This is a standard
-			// recursive backtracker with a slight modification.  If we're
-			// at the last cell and there are no unvisited cells then we
-			// return "true".  If the recursion returns true then we return
-			// true.  If it's false then we try the next wall, and return
-			// false if all return false.
-			//
-			// Without offering a proof I believe that the time this takes
-			// to generate a random path grows exponentially with the maze
-			// size.  Just doing simple tests, I can get it to work easily
-			// on a 7x5 square maze (at least one dimension has to be odd
-			// for a square maze), 9x6 works sometimes,  but 11x7
-			// essentially locks up.
-			Maze.maze_styles.unicursal = function() {
-				this.trim_dead_end_cells();
-
-				const end_cell = this.end_cell();
-				const max_depth = this.cells.length - 1;
-
-				const recursive_maze = (cell, entry_wall, depth) => {
-					cell.depth = depth;
-					cell.entry_wall = entry_wall;
-
-					// Check if this is the end (yes, I'm aware of the
-					// optimization).
-					if (cell === end_cell) {
-						return depth === max_depth;
-					}
-
-					// Now, go through the surrounding cells and recurse
-					for (const wall_num of cell.perm) {
-						const wall = cell.walls[wall_num];
-						const neighbor = wall.neighbor(cell);
-						if (neighbor && !neighbor.visited()) {
-							wall.open();
-							if (recursive_maze(neighbor, wall, depth + 1)) return true;
-							wall.close();
-						}
-					}
-
-					return false;
-				};
-
-				if (!recursive_maze(this.start_cell(), null, 0)) {
-					throw new Error("Cannot create unicursal maze with these parameters.");
 				}
 			};
 
@@ -2768,10 +2721,6 @@
 				'bacterial': {
 					'name': 'Bacterial',
 					'algo': Maze.maze_styles.bacterial
-				},
-				'unicursal': {
-					'name': 'unicursal',
-					'algo': Maze.maze_styles.unicursal
 				},
 				'unicursal_pruned': {
 					'name': 'unicursal (pruned)',
