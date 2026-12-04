@@ -752,153 +752,382 @@
 				this.find_depth(this.start_cell(), null, 0);
 			}
 
-			// My unicursal algorithm doesn't work well yet.  It sometimes
-			// works.
+			// Unicursal maze - one long path from start to finish that
+			// passes through every cell, with no dead ends.  In graph
+			// terms this is a Hamiltonian path, and finding one is hard in
+			// general, so this is a backtracking search that prunes away
+			// hopeless paths as early as it can.  After each move it
+			// checks:
 			//
-			// Odd way to make a maze - this is really a space filling
-			// curve.  The idea of this is to have one long path from
-			// start to finish with no dead ends.  The way to do this
-			// (or at least the way I'll do it) is that each time the maze
-			// touches a side or an existing path we have to check to make
-			// sure we didn't cut off any cells.  If we did, we backtrack
-			// by one cell, closing the entry wall.  In that case, after
-			// backtracking we need to next move to cell that will move us
-			// into the area that isn't filled - a wall between the
-			// original entry wall and the exit wall.  If there is none we
-			// need to backtrack again until we can find one.
-			Maze.maze_styles.unicursal_better_but_nonfunctional = function() {
-				var end_cell = this.end_cell();
+			// 1. Every unvisited cell must still be reachable from the
+			//    end cell without crossing the path.  If the path has cut
+			//    off a pocket of cells it can never come back for them.
+			// 2. Every unvisited cell needs two ways in and out (the end
+			//    cell needs only one).  A cell that's down to exactly two,
+			//    one of which is the head of the path, must be visited
+			//    next.  If two cells both demand that, we backtrack.
+			// 3. If the cells can be colored like a checkerboard (square,
+			//    hexagonal, diamond, and others), the path alternates
+			//    colors, so the colors of the cells that are left have
+			//    to balance out.  This also catches sizes that can never
+			//    work, such as a square maze with both sides even.
+			//
+			// The search is done with an explicit stack instead of
+			// recursion so large mazes don't overflow the call stack.  If
+			// a search spends too long backtracking it starts over with
+			// new random choices, which is much faster than grinding
+			// through a bad early decision.
+			Maze.maze_styles.unicursal_pruned = function() {
+				var cells = this.cells;
+				var n = cells.length;
 
-				function check_neighbor(cell,entry_wall) {
-					if (!cell || cell == end_cell) {
-						return false;
-					} else {
-						var map = new Array(cell.walls.length);
-						cell.walls.forEach(function(wall,index,arr) {
-							var neighbor = wall.neighbor(cell);
-							map[index] = (!neighbor || neighbor.visited()) ? 'v' : 'u';
-						});
-						if (map.filter(function(x) { return x=='u'; }).length < 2) {
-							// This one only has a single way out
-							return true;
+				for (var i=0 ; i<n ; i++) {
+					cells[i].unicursal_index = i;
+				}
+				var s = this.start_cell().unicursal_index;
+				var e = this.end_cell().unicursal_index;
+				if (s == e) {
+					throw "Cannot create unicursal maze - start and end are the same cell.";
+				}
+
+				// neighbors[i] is a list of distinct neighbor cell numbers
+				// and neighbor_walls[i][k] is the list of walls between cell
+				// i and neighbor k.  Two cells can share more than one wall.
+				var neighbors = new Array(n);
+				var neighbor_walls = new Array(n);
+				for (var i=0 ; i<n ; i++) {
+					neighbors[i] = [];
+					neighbor_walls[i] = [];
+					for (var k=0 ; k<cells[i].walls.length ; k++) {
+						var wall = cells[i].walls[k];
+						var neighbor = wall.neighbor(cells[i]);
+						if (!neighbor) continue;
+						var at = neighbors[i].indexOf(neighbor.unicursal_index);
+						if (at < 0) {
+							neighbors[i].push(neighbor.unicursal_index);
+							neighbor_walls[i].push([wall]);
 						} else {
-							return false;
+							neighbor_walls[i][at].push(wall);
 						}
 					}
 				}
 
-				function recursive_maze(cell,entry_wall,depth) {
-					cell.depth=depth;
-					cell.entry_wall=entry_wall;
-					// Let's see if we're touching a cell that is either
-					// on the outside or is already part of the path,
-					// ignoring the cell from whence we came.
-					var pattern = new Array(cell.perm.length);
-					var must_visit = new Array(cell.perm.length);
-					for (var k=0 ; k<cell.walls.length ; k++) {
-						var neighbor = cell.walls[k].neighbor(cell);
-						pattern[k] = (!neighbor || neighbor.visited()) ? 'v' : 'u';
-						must_visit[k] = check_neighbor(neighbor, cell.walls[k]);
-					}
-					var must_visit_count = must_visit.filter(function(x) { return x; }).length;
-					if (must_visit_count > 1) {
-						// More than one "must visit cell", must backtrack
-						return true;
-					} else if (must_visit_count == 1) {
-						// Must visit this cell
-						var wall_num = must_visit.indexOf(true);
-						var neighbor = cell.walls[wall_num].neighbor(cell);
-						cell.walls[wall_num].open();
-						var backtrack = recursive_maze(neighbor,cell.walls[wall_num],depth+1);
-						if (backtrack) {
-							cell.walls[wall_num].close();
-							return false;
+				function adjacent(a, b) {
+					return neighbors[a].indexOf(b) >= 0;
+				}
+
+				// Try to color the cells like a checkerboard.  If that
+				// works, the parity check can be used.
+				var color = new Array(n).fill(-1);
+				var bipartite = true;
+				for (var i=0 ; i<n && bipartite ; i++) {
+					if (color[i] >= 0) continue;
+					color[i] = 0;
+					var queue = [i];
+					while (queue.length > 0 && bipartite) {
+						var c = queue.pop();
+						for (var k=0 ; k<neighbors[c].length ; k++) {
+							var nb = neighbors[c][k];
+							if (color[nb] < 0) {
+								color[nb] = 1 - color[c];
+								queue.push(nb);
+							} else if (color[nb] == color[c]) {
+								bipartite = false;
+								break;
+							}
 						}
-					} else if (pattern.join('').match(/(v+|u+)/g).length >= 4) {
-						// We're touching an outside wall or another
-						// part of the path, make sure we didn't just
-						// cut off some cells.  If we did cut off some
-						// cells, there will be a closed path of walls
-						// around the cells.  If that closed path
-						// includes the "exit cell", it should be
-						// ignored.  If it doesn't include the exit
-						// cell, it'll be enclosed and we'll backtrack.
-						// There is likely a way to determine this based
-						// on whether the path is clockwise or CCW
-						// depending on the relationship between the
-						// current cell and the touched cell/wall, but
-						// I'll figure that out later.
-						//
-						// A little later: This might not completely solve
-						// it, but if we run into another wall we can
-						// determine if this block cuts a space into two
-						// pieces.  This is a dirt simple computation -
-						// between the current wall and the entry wall
-						// there should be closed walls with unvisited
-						// neighbor cells on each side.  The only
-						// difference is if we're at the end cell, in
-						// which case any unvisited neighbor cells will
-						// cause a backtrack.
-						//
-						// More simply stated, if we start at 0 and go
-						// through all the walls on the current cell,
-						// we may find alternating sections of visited
-						// cell/outer wall, unvisited cell, visited
-						// cell/outer wall, unvisited cell.  If we find
-						// that pattern, we backtrack.
-						//
-						// Okay, more.  From the current cell, we need to
-						// determine which cell to visit next.  Any other
-						// neighboring unvisited cells should have at least
-						// two walls that are on unvisited cells, and those
-						// two walls should share one end point.  So if the
-						// current square causes any of its neighbors to have
-						// only one openable wall we need to backtrack.
-						return true;
 					}
-					// If it's the last cell, we backtrack if there
-					// are any unvisited cells around it.
-					if (cell == end_cell) {
-						if (pattern.indexOf('u') > -1) {
-							return true;
-						}
+				}
+
+				// Search state.  "remaining" and "color_count" count only
+				// cells that aren't on the path, and free_count[i] is the
+				// number of cell i's neighbors that aren't on the path.
+				var visited, free_count, remaining, color_count;
+				var flood_mark = new Int32Array(n), flood_serial = 0;
+
+				function visit(c) {
+					visited[c] = 1;
+					remaining--;
+					if (bipartite) color_count[color[c]]--;
+					for (var k=0 ; k<neighbors[c].length ; k++) {
+						free_count[neighbors[c][k]]--;
+					}
+				}
+
+				function unvisit(c) {
+					visited[c] = 0;
+					remaining++;
+					if (bipartite) color_count[color[c]]++;
+					for (var k=0 ; k<neighbors[c].length ; k++) {
+						free_count[neighbors[c][k]]++;
+					}
+				}
+
+				// Can unvisited cell u still be passed through (or ended
+				// at, for the end cell) given that "head" is the end of
+				// the path?
+				function has_enough_exits(u, head) {
+					var exits = free_count[u] + (adjacent(u, head) ? 1 : 0);
+					return exits >= (u == e ? 1 : 2);
+				}
+
+				// For checkerboard-colored mazes: can a path from cell x to
+				// cell y pass through a set of cells, of which "same" are
+				// x's color and "other" are the other color?  The path
+				// alternates colors, so an even number of cells has to be
+				// split evenly with x and y different colors, and an odd
+				// number has one extra of x's color with y the same color.
+				function balanced(x, y, same, other) {
+					if ((same + other) % 2 == 0) {
+						return same == other && color[x] != color[y];
 					} else {
-						// If it's not the last cell and it's a dead end, then
-						// we backtrack
-						if (pattern.join('').match(/^v+$/)) {
-							return true;
+						return same == other + 1 && color[x] == color[y];
+					}
+				}
+
+				// Returns true if the path, with "head" just added after
+				// "prev", might still be completed.
+				function still_possible(head, prev) {
+					if (remaining == 0) return head == e;
+					if (head == e) return false;
+					if (free_count[head] == 0) return false;
+
+					// The previous head's neighbors just lost a way out
+					if (prev !== null) {
+						for (var k=0 ; k<neighbors[prev].length ; k++) {
+							var u = neighbors[prev][k];
+							if (!visited[u] && !has_enough_exits(u, head)) return false;
 						}
 					}
 
-					var backtracked = false;
-					var visited_elsewhere = false;
+					// At most one neighbor can insist on being next
+					var forced = 0;
+					for (var k=0 ; k<neighbors[head].length ; k++) {
+						var u = neighbors[head][k];
+						if (!visited[u] && u != e && free_count[u] == 1) forced++;
+					}
+					if (forced > 1) return false;
 
-					// Now, go through the surrounding cells and recurse
-					var possible_walls = [];
-					for (var k=0 ; k<cell.perm.length ; k++) {
-						var wall_num = cell.perm[k];
-						if (pattern[wall_num] == 'u') {
-							var neighbor = cell.walls[wall_num].neighbor(cell);
-							cell.walls[wall_num].open();
-							var backtrack = recursive_maze(neighbor,cell.walls[wall_num],depth+1);
-							if (backtrack) {
-								cell.walls[wall_num].close();
-								backtracked = true;
-							} else {
-								visited_elsewhere = true;
+					// The rest of the path runs from head through every
+					// unvisited cell to the end, alternating colors.
+					if (bipartite && !balanced(head, e, color_count[color[head]] + 1, color_count[1 - color[head]])) {
+						return false;
+					}
+
+					return no_bad_bottlenecks(head);
+				}
+
+				// The rest of the path has to run from head to the end
+				// through every unvisited cell.  So every unvisited cell
+				// must be reachable from head, and no single cell can be a
+				// bottleneck that the path can't get through properly.  If
+				// removing a cell cuts off a pocket of cells, the path can
+				// enter that pocket only once and never come back out, so
+				// the pocket must hold the end cell, and there can be only
+				// one such pocket.  The path then has to cover everything
+				// outside the pocket on its way to the bottleneck cell, and
+				// everything inside it on the way from there to the end, so
+				// for checkerboard-colored mazes both parts have to balance.
+				//
+				// This is Tarjan's algorithm for finding articulation
+				// points, done as a depth-first search from head.  low[c]
+				// is the earliest cell reachable from c's subtree with one
+				// jump back up the tree; if a child's subtree can't get
+				// above c, removing c cuts that subtree off.
+				var order = new Int32Array(n), low = new Int32Array(n);
+				var last_in_subtree = new Int32Array(n);
+				var search_stack = new Int32Array(n), next_neighbor = new Int32Array(n);
+				var parent = new Int32Array(n);
+				// Number of cells of each color in each cell's subtree
+				var subtree_colors = [new Int32Array(n), new Int32Array(n)];
+
+				function no_bad_bottlenecks(head) {
+					flood_serial++;
+					var counter = 0;
+					var head_children = 0;
+					var depth = 0;
+					// Cells of each color left to cover, including head
+					var total_colors = [0, 0];
+					if (bipartite) {
+						total_colors[0] = color_count[0] + (color[head] == 0 ? 1 : 0);
+						total_colors[1] = color_count[1] + (color[head] == 1 ? 1 : 0);
+						subtree_colors[color[head]][head] = 1;
+						subtree_colors[1 - color[head]][head] = 0;
+					}
+
+					flood_mark[head] = flood_serial;
+					order[head] = low[head] = counter++;
+					parent[head] = -1;
+					next_neighbor[head] = 0;
+					search_stack[depth++] = head;
+
+					while (depth > 0) {
+						var c = search_stack[depth-1];
+						if (next_neighbor[c] < neighbors[c].length) {
+							var nb = neighbors[c][next_neighbor[c]++];
+							if (visited[nb] && nb != head) continue;
+							if (flood_mark[nb] != flood_serial) {
+								flood_mark[nb] = flood_serial;
+								order[nb] = low[nb] = counter++;
+								parent[nb] = c;
+								if (bipartite) {
+									subtree_colors[color[nb]][nb] = 1;
+									subtree_colors[1 - color[nb]][nb] = 0;
+								}
+								next_neighbor[nb] = 0;
+								search_stack[depth++] = nb;
+								if (c == head) head_children++;
+							} else if (nb != parent[c] && order[nb] < low[c]) {
+								low[c] = order[nb];
+							}
+						} else {
+							// Done with c - its whole subtree has been seen
+							depth--;
+							last_in_subtree[c] = counter - 1;
+							var p = parent[c];
+							if (p >= 0) {
+								if (low[c] < low[p]) low[p] = low[c];
+								if (bipartite) {
+									subtree_colors[0][p] += subtree_colors[0][c];
+									subtree_colors[1][p] += subtree_colors[1][c];
+								}
+								if (p != head && low[c] >= order[p]) {
+									// Removing p cuts off c's subtree.
+									// That's fine only if the end is in
+									// there and it's the only pocket.
+									if (p == e) return false;
+									if (flood_mark[e] != flood_serial || order[e] < order[c] || order[e] > last_in_subtree[c]) return false;
+									if (bottleneck_pockets[p] == flood_serial) return false;
+									bottleneck_pockets[p] = flood_serial;
+									if (bipartite) {
+										// From p through the pocket to the end
+										var pc = color[p];
+										if (!balanced(p, e, subtree_colors[pc][c] + 1, subtree_colors[1 - pc][c])) return false;
+										// From head through everything else to p
+										var hc = color[head];
+										if (!balanced(head, p, total_colors[hc] - subtree_colors[hc][c], total_colors[1 - hc] - subtree_colors[1 - hc][c])) return false;
+									}
+								}
 							}
 						}
 					}
 
-					if (!visited_elsewhere && backtracked) {
-						return true;
-					} else {
-						// Don't backtrack
-						return false;
+					// Everything must be reachable, and the path can't
+					// split at head itself.
+					return counter == remaining + 1 && head_children == 1;
+				}
+				var bottleneck_pockets = new Int32Array(n);
+
+				// The order in which to try the next cells from "head".  A
+				// forced cell goes alone, otherwise it's random.
+				function next_choices(head) {
+					var choices = [];
+					for (var k=0 ; k<neighbors[head].length ; k++) {
+						var u = neighbors[head][k];
+						if (visited[u]) continue;
+						if (u != e && free_count[u] == 1) return [u];
+						choices.push(u);
 					}
+					var order = random_perm(choices.length);
+					return order.map(function(x) { return choices[x]; });
 				}
 
-				recursive_maze(this.start_cell(),null,0);
+				// One search attempt.  Returns the path as a list of cell
+				// numbers, null if it ran out of steps, or false if it
+				// proved that there is no path at all.
+				//
+				// A search that goes wrong early can spend forever trying
+				// every way to finish a path that was doomed from the
+				// start.  So if it goes "stall_limit" steps without getting
+				// any farther along, it jumps back to a random point on
+				// the path and carries on from there with new choices.
+				// After a jump, running out of choices no longer proves
+				// that there's no path, since some were skipped.
+				function attempt(max_steps, stall_limit) {
+					visited = new Uint8Array(n);
+					free_count = new Int32Array(n);
+					for (var i=0 ; i<n ; i++) free_count[i] = neighbors[i].length;
+					remaining = n;
+					color_count = [0, 0];
+					if (bipartite) {
+						for (var i=0 ; i<n ; i++) color_count[color[i]]++;
+					}
+
+					visit(s);
+					if (!still_possible(s, null)) return false;
+
+					var path = [s];
+					var choices = [next_choices(s)];
+					var tried = [0];
+					var steps = 0;
+					var farthest = 1, stall = 0, jumped = false;
+
+					while (path.length > 0) {
+						var top = path.length - 1;
+						if (tried[top] < choices[top].length) {
+							var c = choices[top][tried[top]++];
+							if (visited[c]) continue;
+							visit(c);
+							if (++steps > max_steps) return null;
+							if (still_possible(c, path[top])) {
+								path.push(c);
+								if (remaining == 0) return path;
+								choices.push(next_choices(c));
+								tried.push(0);
+								if (path.length > farthest) {
+									farthest = path.length;
+									stall = 0;
+								}
+							} else {
+								unvisit(c);
+							}
+							if (++stall > stall_limit) {
+								// Stuck - jump back to a random point
+								var back_to = 1 + Math.floor(Math.random() * (path.length - 1));
+								while (path.length > back_to) {
+									unvisit(path.pop());
+									choices.pop();
+									tried.pop();
+								}
+								choices[back_to-1] = next_choices(path[back_to-1]);
+								tried[back_to-1] = 0;
+								farthest = path.length;
+								stall = 0;
+								jumped = true;
+							}
+						} else {
+							unvisit(path.pop());
+							choices.pop();
+							tried.pop();
+						}
+					}
+					return jumped ? null : false;
+				}
+
+				var path = null;
+				var max_steps = 20 * n + 1000;
+				var stall_limit = 4 * Math.ceil(Math.sqrt(n));
+				for (var tries=0 ; tries<100 && !path ; tries++) {
+					path = attempt(max_steps, stall_limit);
+					if (path === false) {
+						throw "No single path can pass through every cell of this maze.  Try a different size or style.";
+					}
+				}
+				if (!path) {
+					throw "Gave up looking for a unicursal maze.  Try a smaller size.";
+				}
+
+				// Open up the walls along the path
+				cells[s].depth = 0;
+				cells[s].entry_wall = null;
+				for (var i=1 ; i<path.length ; i++) {
+					var from = path[i-1], to = path[i];
+					var walls = neighbor_walls[from][neighbors[from].indexOf(to)];
+					var wall = walls[Math.floor(Math.random() * walls.length)];
+					wall.open();
+					cells[to].depth = i;
+					cells[to].entry_wall = wall;
+				}
 			}
 
 			// Really inefficient unicursal algorithm.  This is a standard
@@ -2099,6 +2328,10 @@
 				'unicursal': {
 					'name': 'unicursal',
 					'algo': Maze.maze_styles.unicursal
+				},
+				'unicursal_pruned': {
+					'name': 'unicursal (pruned)',
+					'algo': Maze.maze_styles.unicursal_pruned
 				},
 				'drunk_walk': {
 					'name': 'drunk_walk',
