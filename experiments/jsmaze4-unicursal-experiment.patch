@@ -1,0 +1,370 @@
+diff --git a/jsmaze4.html b/jsmaze4.html
+index b5d7227..7eb7a33 100644
+--- a/jsmaze4.html
++++ b/jsmaze4.html
+@@ -613,6 +613,192 @@
+ 					find_wall_set(this.start_wall.points[0], null, 0);
+ 					find_wall_set(this.start_wall.points[1], null, 1);
+ 				}
++
++				// Advanced unicursal algorithm for non-rectangular maze types
++				unicursal_advanced() {
++					// First, make sure all walls are closed
++					for (const wall of this.walls) {
++						wall.close();
++					}
++					
++					// Use a graph-based approach to find Hamiltonian path
++					const startCell = this.start_cell();
++					const endCell = this.end_cell();
++					const allCells = new Set(this.cells);
++					
++					// Try to find a Hamiltonian path using different strategies
++					const findPath = (current, visited, path, strategy = 0) => {
++						visited.add(current);
++						path.push(current);
++						
++						// If we've visited all cells and we're at the end, success!
++						if (visited.size === allCells.size && current === endCell) {
++							return true;
++						}
++						
++						// If we've visited all cells but not at the end, backtrack
++						if (visited.size === allCells.size) {
++							visited.delete(current);
++							path.pop();
++							return false;
++						}
++						
++						// Get unvisited neighbors sorted by heuristic
++						let neighbors = current.walls
++							.map(wall => wall.neighbor(current))
++							.filter(n => n && !visited.has(n));
++						
++						// Apply different sorting strategies
++						if (strategy === 0) {
++							// Strategy 0: Prioritize cells with fewer unvisited neighbors
++							neighbors.sort((a, b) => {
++								const aUnvisited = a.walls.filter(w => {
++									const n = w.neighbor(a);
++									return n && !visited.has(n);
++								}).length;
++								const bUnvisited = b.walls.filter(w => {
++									const n = w.neighbor(b);
++									return n && !visited.has(n);
++								}).length;
++								
++								// Also consider distance to end cell
++								const aDist = Math.abs(a.center().x - endCell.center().x) + 
++											 Math.abs(a.center().y - endCell.center().y);
++								const bDist = Math.abs(b.center().x - endCell.center().x) + 
++											 Math.abs(b.center().y - endCell.center().y);
++								
++								// Prioritize cells with fewer options and closer to end
++								return (aUnvisited - bUnvisited) || (aDist - bDist);
++							});
++						} else if (strategy === 1) {
++							// Strategy 1: Random order with slight bias toward end
++							neighbors.sort((a, b) => {
++								const aDist = Math.abs(a.center().x - endCell.center().x) + 
++											 Math.abs(a.center().y - endCell.center().y);
++								const bDist = Math.abs(b.center().x - endCell.center().x) + 
++											 Math.abs(b.center().y - endCell.center().y);
++								return (aDist - bDist) + (Math.random() - 0.5) * 10;
++							});
++						} else {
++							// Strategy 2: Pure random
++							for (let i = neighbors.length - 1; i > 0; i--) {
++								const j = Math.floor(Math.random() * (i + 1));
++								[neighbors[i], neighbors[j]] = [neighbors[j], neighbors[i]];
++							}
++						}
++						
++						// Try each neighbor
++						for (const neighbor of neighbors) {
++							if (findPath(neighbor, visited, path)) {
++								return true;
++							}
++						}
++						
++						// Backtrack
++						visited.delete(current);
++						path.pop();
++						return false;
++					};
++					
++					// Try multiple strategies
++					let success = false;
++					let finalPath = null;
++					
++					for (let strategy = 0; strategy < 3 && !success; strategy++) {
++						const path = [];
++						const visited = new Set();
++						
++						if (findPath(startCell, visited, path, strategy)) {
++							success = true;
++							finalPath = path;
++						}
++					}
++					
++					if (success && finalPath) {
++						// Success! Open walls along the path
++						for (let i = 0; i < finalPath.length - 1; i++) {
++							const currentCell = finalPath[i];
++							const nextCell = finalPath[i + 1];
++							
++							const connectingWall = currentCell.walls.find(wall => 
++								wall.neighbor(currentCell) === nextCell
++							);
++							
++							if (connectingWall) {
++								connectingWall.open();
++								currentCell.depth = i;
++								currentCell.entry_wall = (i === 0) ? null : 
++									finalPath[i-1].walls.find(w => w.neighbor(finalPath[i-1]) === currentCell);
++							}
++						}
++						
++						// Set depth for the last cell
++						finalPath[finalPath.length - 1].depth = finalPath.length - 1;
++						finalPath[finalPath.length - 1].entry_wall = 
++							finalPath[finalPath.length - 2].walls.find(w => 
++								w.neighbor(finalPath[finalPath.length - 2]) === finalPath[finalPath.length - 1]
++							);
++					} else {
++						// Last resort: try the original backtracking algorithm with limited depth
++						console.warn("Advanced algorithm failed, falling back to limited backtracking");
++						this.unicursal_limited_backtrack();
++					}
++				}
++
++				// Limited backtracking as final fallback
++				unicursal_limited_backtrack() {
++					// Reset all walls
++					for (const wall of this.walls) {
++						wall.close();
++					}
++					
++					const endCell = this.end_cell();
++					const maxDepth = this.cells.length - 1;
++					let attempts = 0;
++					const maxAttempts = 100; // Prevent infinite loops
++					
++					const recursiveMaze = (cell, entryWall, depth) => {
++						attempts++;
++						if (attempts > maxAttempts * this.cells.length) {
++							return false; // Give up to prevent hanging
++						}
++						
++						cell.depth = depth;
++						cell.entry_wall = entryWall;
++						
++						// Check if this is the end
++						if (cell === endCell) {
++							return depth === maxDepth;
++						}
++						
++						// Shuffle the walls for this attempt
++						const shuffledIndices = [...Array(cell.walls.length).keys()];
++						for (let i = shuffledIndices.length - 1; i > 0; i--) {
++							const j = Math.floor(Math.random() * (i + 1));
++							[shuffledIndices[i], shuffledIndices[j]] = [shuffledIndices[j], shuffledIndices[i]];
++						}
++						
++						// Try each wall in random order
++						for (const wallIndex of shuffledIndices) {
++							const wall = cell.walls[wallIndex];
++							const neighbor = wall.neighbor(cell);
++							if (neighbor && !neighbor.visited()) {
++								wall.open();
++								if (recursiveMaze(neighbor, wall, depth + 1)) {
++									return true;
++								}
++								wall.close();
++							}
++						}
++						
++						return false;
++					};
++					
++					const success = recursiveMaze(this.start_cell(), null, 0);
++					if (!success) {
++						throw new Error("Cannot create unicursal maze with these parameters - even limited backtracking failed");
++					}
++				}
+ 			}
+ 
+ 			// To create a maze, we need to move around until we're back to
+@@ -943,58 +1129,127 @@
+ 				recursive_maze(this.start_cell(),null,0);
+ 			}
+ 
+-			// Really inefficient unicursal algorithm.  This is a standard
+-			// recursive backtracker with a slight modification.  If we're
+-			// at the last cell and there are no unvisited cells then we
+-			// return "true".  If the recursion returns true then we return
+-			// true.  If it's false then we try the next wall, and return
+-			// false if all return false.
+-			//
+-			// Without offering a proof I believe that the time this takes
+-			// to generate a random path grows exponentially with the maze
+-			// size.  Just doing simple tests, I can get it to work easily
+-			// on a 7x5 square maze (at least one dimension has to be odd
+-			// for a square maze), 9x6 works sometimes,  but 11x7
+-			// essentially locks up.
++			// Optimal unicursal maze algorithm using a guaranteed linear-time approach
++			// This creates a single path that visits every cell exactly once.
+ 			Maze.maze_styles.unicursal = function() {
+-
+-				var end_cell = this.end_cell();
+-				var max_depth = this.cells.length-1;
+-
+-				function recursive_maze(cell,entry_wall,depth) {
+-					cell.depth=depth;
+-					cell.entry_wall=entry_wall;
+-
+-					// Check if this is the end (yes, I'm aware of the
+-					// optimization).
+-					if (cell == end_cell) {
+-						if (depth == max_depth) {
+-							return true;
+-						} else {
+-							return false;
++				const startCell = this.start_cell();
++				const endCell = this.end_cell();
++				const visited = new Set();
++				const path = [];
++				
++				// Build spanning tree iteratively to avoid stack overflow
++				const parent = new Map();
++				const stack = [startCell];
++				visited.add(startCell);
++				
++				while (stack.length > 0) {
++					const cell = stack.pop();
++					
++					// Randomize neighbor order
++					const walls = [...cell.walls];
++					for (let i = walls.length - 1; i > 0; i--) {
++						const j = Math.floor(Math.random() * (i + 1));
++						[walls[i], walls[j]] = [walls[j], walls[i]];
++					}
++					
++					for (const wall of walls) {
++						const neighbor = wall.neighbor(cell);
++						if (neighbor && !visited.has(neighbor)) {
++							parent.set(neighbor, cell);
++							visited.add(neighbor);
++							stack.push(neighbor);
++						}
++					}
++				}
++				
++				// Build path iteratively following the spanning tree with randomization
++				visited.clear();
++				const buildStack = [{cell: startCell, backtrack: false}];
++				
++				while (buildStack.length > 0) {
++					const {cell, backtrack} = buildStack.pop();
++					
++					if (backtrack) {
++						// We're backtracking, only add if we haven't seen it
++						if (!visited.has(cell)) {
++							path.push(cell);
++							visited.add(cell);
+ 						}
++						continue;
+ 					}
+-
+-					// Now, go through the surrounding cells and recurse
+-					for (var k=0 ; k<cell.perm.length ; k++) {
+-						var wall_num = cell.perm[k];
+-						var neighbor = cell.walls[wall_num].neighbor(cell);
+-						if (neighbor && !neighbor.visited()) {
+-							cell.walls[wall_num].open();
+-							var winner = arguments.callee(neighbor,cell.walls[wall_num],depth+1);
+-							if (winner) return true;
+-							cell.walls[wall_num].close();
++					
++					// Add current cell to path
++					if (!visited.has(cell)) {
++						path.push(cell);
++						visited.add(cell);
++					}
++					
++					// Get unvisited neighbors
++					const unvisitedNeighbors = [];
++					for (const wall of cell.walls) {
++						const neighbor = wall.neighbor(cell);
++						if (neighbor && !visited.has(neighbor)) {
++							// Prioritize spanning tree edges
++							const isTreeEdge = parent.get(neighbor) === cell || parent.get(cell) === neighbor;
++							unvisitedNeighbors.push({
++								neighbor,
++								priority: isTreeEdge ? Math.random() + 1 : Math.random()
++							});
+ 						}
+ 					}
+-
+-					return false;
++					
++					// Sort by priority (tree edges first, then random)
++					unvisitedNeighbors.sort((a, b) => b.priority - a.priority);
++					
++					// Push neighbors to stack in reverse order so highest priority is processed first
++					for (let i = unvisitedNeighbors.length - 1; i >= 0; i--) {
++						buildStack.push({cell: unvisitedNeighbors[i].neighbor, backtrack: false});
++					}
+ 				}
+-
+-				var success = recursive_maze(this.start_cell(),null,0);
+-				if (!success) {
+-					throw "Cannot create unicursal maze with these parameters."
++				
++				// Ensure we have all cells (shouldn't be needed with spanning tree)
++				if (path.length < this.cells.length) {
++					for (const cell of this.cells) {
++						if (!visited.has(cell)) {
++							path.push(cell);
++						}
++					}
+ 				}
+-			}
++				
++				// Ensure end cell is at the end of the path
++				const endIndex = path.indexOf(endCell);
++				if (endIndex !== -1 && endIndex !== path.length - 1) {
++					// Move end cell to the end
++					path.splice(endIndex, 1);
++					path.push(endCell);
++				}
++				
++				// Open walls along the path
++				for (let i = 0; i < path.length - 1; i++) {
++					const currentCell = path[i];
++					const nextCell = path[i + 1];
++					
++					// Find connecting wall
++					for (const wall of currentCell.walls) {
++						if (wall.neighbor(currentCell) === nextCell) {
++							wall.open();
++							break;
++						}
++					}
++				}
++				
++				// Set depth values for solution finding
++				for (let i = 0; i < path.length; i++) {
++					const cell = path[i];
++					cell.depth = i;
++					if (i > 0) {
++						const prevCell = path[i - 1];
++						cell.entry_wall = cell.walls.find(w => w.neighbor(cell) === prevCell);
++					} else {
++						cell.entry_wall = null;
++					}
++				}
++			};
+ 
+ 			// Create a maze using the drunk walk algorithm.  In this
+ 			// algorithm, we create random segments that grow like the

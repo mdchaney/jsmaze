@@ -1,0 +1,2809 @@
+<!DOCTYPE html>
+<html lang="en">
+
+	<head>
+		<title>Maze</title>
+		<meta charset="UTF-8">
+		<style type="text/css" id="maze-style">
+			html { width: 100vw; height: 100vh; }
+			body, div, table, tr, th, td { margin: 0; padding: 0; border: 0; }
+			body { width: 100vw; height: 100vh; background: #ddd; }
+			div#wrap { width: 100vw; height: 100vh; margin: auto auto; }
+			div#svg-container { width: 100vw; height: calc(100vh - 50px); background: #fff; position: relative; }
+			div#form { width: 100vw; min-height: 50px; position: relative; }
+			h1 { display: inline-block; margin: 0; margin-right: 2rem; }
+
+			svg { width: 100%; height: 100%; }
+			svg rect { stroke: #00f; stroke-width: 1; }
+
+			svg polygon.depth-map { stroke-width: 1; }
+			/* depth map inserted here */
+
+			svg line.wall { stroke: white; stroke-width: 1; }
+			svg line.wall.open { opacity: 0.0; }
+
+			svg line.edge { stroke: #fff; stroke-width: 1; opacity: 0.0; z-index: 1; }
+			svg line.edge.open { stroke-width: 2; }
+			svg line.edge.closed { stroke-width: 1; stroke-dasharray: 4 1; }
+
+			svg.plain line.edge { stroke: #0800ff; }
+			svg.plain line.closed { stroke: #0800ff; }
+
+			svg circle.cell-center { stroke: #ff0008; stroke-width: 1; opacity: 0.0; z-index: 2; }
+
+			svg.plain { background: white; }
+			svg.plain line.wall { stroke: black; }
+			svg.plain polygon.depth-map { fill: white; stroke: white; }
+
+			svg.show-sets-1 line.set-0 { stroke: #f00; }
+			svg.show-sets-1 line.set-1 { stroke: #0f0; }
+
+			svg.show-sets-2 line.set-0 { stroke: #0f0; }
+			svg.show-sets-2 line.set-1 { stroke: #f00; }
+
+			svg.show-sets-3 line.set-0 { stroke: #000; }
+			svg.show-sets-3 line.set-1 { opacity: 0.0; }
+
+			svg.show-sets-4 line.set-0 { opacity: 0.0; }
+			svg.show-sets-4 line.set-1 { stroke: #000; }
+
+			svg.show-sets-5 line.wall.open { opacity: 1.0; }
+
+			svg.show-sets-6 line.wall { opacity: 0.05; }
+			svg.show-sets-6 line.edge { opacity: 1.0; }
+			svg.show-sets-6 line.edge.closed { opacity: 0.33; }
+			svg.show-sets-6 circle.cell-center { opacity: 1.0; }
+
+			svg.no-depth polygon.depth-map { opacity: 0.0; }
+			svg.no-depth rect#bg { fill: blue; }
+			svg.plain rect#bg { fill: white; background: white; }
+
+			svg polyline#solution { fill: none; stroke-width: 2; }
+			svg polyline#solution { stroke: #ff0; z-index: 5; }
+
+			svg.plain polyline#solution { stroke: #f0f; }
+
+			svg polyline#solution { opacity: 0.0; }
+			svg.show-solution polyline#solution { opacity: 1.0; }
+		</style>
+		<script>
+
+			// Get query parameters from the url.  This returns an object like this:
+			//	?param            => args['param']=true
+			// ?param=value      => args['param']=value
+			// ?param[]=value    => args['param']=[value,...]
+			const get_args = () => {
+				const args = {};
+
+				const query_string = location.search.slice(1);
+				if (!query_string) return args;
+				const query_pairs = query_string.split('&');
+
+				query_pairs.forEach(pair => {
+					const equal_position = pair.indexOf('=');
+					if (equal_position < 0) {
+						args[my_uri_decoder(pair)] = true;
+					} else {
+						let pname = my_uri_decoder(pair.slice(0, equal_position));
+						const pvalue = my_uri_decoder(pair.slice(equal_position + 1));
+						// If a name is followed by [], then we'll create an array of
+						// values.  This is good for a multiple-select box
+						if (pname.match(/\[\]$/)) {
+							pname = pname.slice(0, -2);
+							if (!args[pname]) args[pname] = [];
+							args[pname].push(pvalue);
+						} else {
+							args[pname] = pvalue;
+						}
+					}
+				});
+
+				return args;
+			};
+
+			const my_uri_decoder = v => decodeURIComponent(v.replace(/\+/g,'%20'));
+
+			// Easily add functions to run at load time
+			const add_body_onload = func => {
+				const old_body_onload = window.onload;
+				window.onload = () => {
+					if (old_body_onload) old_body_onload();
+					func();
+				};
+			};
+
+			// Gives us a random permutation.  This is Durstenfeld's
+			// version of Knuth's shuffle, with in-place swapping.
+			const random_perm = len => {
+				const orig = Array.from({length: len}, (_, i) => i);
+				for (let x = len - 1; x > 0; x--) {
+					const offset = Math.floor(Math.random() * (x + 1));
+					if (offset !== x) {
+						[orig[offset], orig[x]] = [orig[x], orig[offset]];
+					}
+				}
+				return orig;
+			};
+
+			// after "svg polygon.depth-map" we can add some lines for depth
+			const style_sheet = document.getElementById('maze-style').sheet;
+			const svg_polygon_line_number = Array.from(style_sheet.cssRules).findIndex(line => line.selectorText === 'svg polygon.depth-map');
+			if (svg_polygon_line_number !== -1) {
+				//svg polygon.depth-map.depth-0 { fill: #000000; stroke: #000000; }
+				for (let i = 0; i < 256; i++) {
+					const color = i.toString(16).padStart(2, '0');
+					style_sheet.insertRule(`svg polygon.depth-map.depth-${i} { fill: #0000${color}; stroke: #0000${color}; }`, svg_polygon_line_number);
+				}
+			}
+
+			// The maze is set on a set of points, some of which connect to
+			// form walls.  A closed set of walls connects to create a
+			// cell.  We use object references between cells and walls
+			// to quickly be able to traverse the maze.  So, a wall has a
+			// list of both cells to which it connects and a cell has a
+			// list of all of its walls.
+			//
+			// Points have an x,y coordinate that exists to specify their
+			// position relative to other points.  They also have a set of
+			// walls that use them as an end point.
+
+			class Point {
+				constructor(x, y) {
+					this.x = x;
+					this.y = y;
+					this.walls = [];
+				}
+
+				// Add another point to this one.
+				plus(other_point) {
+					return new Point(this.x + other_point.x, this.y + other_point.y);
+				}
+
+				// Subtract another point from this one
+				minus(other_point) {
+					return new Point(this.x - other_point.x, this.y - other_point.y);
+				}
+
+				// Divide the point
+				divided_by(divisor) {
+					return new Point(this.x / divisor, this.y / divisor);
+				}
+
+				// for generalized code the multiplier might be another
+				// point.  Assuming a fixed number here.
+				times(multiplier) {
+					return new Point(this.x * multiplier, this.y * multiplier);
+				}
+
+				// Compute distance between points.  Between "distance_to"
+				// and "angle_to" we have a set of polar coordinates of
+				// "other_point" if "this" is at the origin.
+				distance_to(other_point) {
+					return Math.sqrt((other_point.x - this.x) ** 2 + (other_point.y - this.y) ** 2);
+				}
+
+				// From this point, find the angle to another point
+				angle_to(other_point) {
+					return Math.atan2(other_point.y - this.y, other_point.x - this.x);
+				}
+
+				// Given a wall, find the next wall in clockwise order
+				next_cw_wall(this_wall) {
+					const wall_at = this.walls.findIndex(wall => wall === this_wall);
+					if (wall_at !== -1) {
+						return wall_at > 0 ? this.walls[wall_at - 1] : this.walls[this.walls.length - 1];
+					}
+					return null;
+				}
+
+				// Sorts all walls attached to this point in rotational order
+				sort_walls() {
+					const walls = this.walls.map(wall => [wall, this.angle_to(wall.other_end(this))]);
+					walls.sort((a, b) => a[1] - b[1]);
+					this.walls = walls.map(([wall]) => wall);
+				}
+
+				// Removes duplicate walls - they should already be sorted.
+				// This will remove the wall reference from the other end
+				// point, also.
+				uniq_walls() {
+					// assuming there are walls - if none or one return immediately
+					if (this.walls.length < 2) return;
+					let last_wall_other_end = null;
+					for (let j = this.walls.length - 1; j >= 0; j--) {
+						const wall = this.walls[j];
+						const other_end = wall.other_end(this);
+						if (other_end === last_wall_other_end) {
+							// This wall is going away - remove from other end
+							// point wall list, also
+							this.walls.splice(j, 1);
+							other_end.walls = other_end.walls.filter(w => w !== wall);
+						} else {
+							last_wall_other_end = other_end;
+						}
+					}
+				}
+
+				// Finds all faces attached to a point that aren't yet "found"
+				// and returns an array of Cells.  The "signed_area" makes sure
+				// that we only find faces that have walls/vertices in
+				// clockwise order.  The reason is that the algorithm will find
+				// the face from all of the outside walls.  The
+				// "safety_counter" can also make it fairly easy to ignore
+				// those, but ultimately the only real way to ignore it in all
+				// circumstances is to recognize that it'll have a negative
+				// "signed_area".
+				find_faces(max_face_size) {
+					const ret_cells = [];
+					for (const wall of this.walls) {
+						if (!wall.traversed(this, wall.other_end(this))) {
+							let safety_counter = 0;
+							const walls = [];
+							let this_point = this;
+							let other_point;
+							let signed_area = 0;   // Make sure we're going around clockwise
+							let current_wall = wall;
+							do {
+								walls.push(current_wall);
+								other_point = current_wall.other_end(this_point);
+								signed_area += (this_point.x * other_point.y - other_point.x * this_point.y);
+								this_point = current_wall.traverse(this_point, other_point);
+								current_wall = this_point.next_cw_wall(current_wall);
+								safety_counter++;
+							} while (this_point !== this && current_wall);
+							if (walls.length <= max_face_size && signed_area > 0 && current_wall) {
+								ret_cells.push(new Cell(walls));
+							}
+						}
+					}
+					return ret_cells;
+				}
+
+				// returns a string representing the point
+				toString() {
+					return `${this.x},${this.y}`;
+				}
+
+				// remove all walls
+				remove_walls() {
+					this.walls = [];
+				}
+			}
+
+			// Walls have a few pieces of information: two end points, the
+			// state (open (0) or closed (1)), and the two cells that it
+			// connects.
+
+			class Wall {
+				constructor(p1, p2) {
+					this.points = [p1, p2];
+					this.state = 1;
+					this.cells = [];
+					p1.walls.push(this);
+					p2.walls.push(this);
+					// These are used for face finding - "down" is "point 0 to
+					// point 1", "up" is "point 1 to point 0".
+					this.traversed_down = false;
+					this.traversed_up = false;
+					// Used to keep track of both "sides"
+					this.set = null;
+				}
+
+				// Return a point representing the center of this wall
+				center() {
+					return new Point((this.points[0].x + this.points[1].x) / 2, (this.points[0].y + this.points[1].y) / 2);
+				}
+
+				// Returns true if the wall is open
+				is_open() {
+					return this.state === 0;
+				}
+
+				// Marks a wall as open, returns "true" if the wall
+				// state changes as a result
+				open() {
+					if (this.state === 0) {
+						return null;
+					} else {
+						this.state = 0;
+						return true;
+					}
+				}
+
+				// Marks a wall as closed, returns "true" if the wall
+				// state changes as a result
+				close() {
+					if (this.state === 1) {
+						return null;
+					} else {
+						this.state = 1;
+						return true;
+					}
+				}
+
+				// Given a point, returns the "other end" point on the wall.
+				other_end(point) {
+					if (this.points[0] === point) {
+						return this.points[1];
+					} else if (this.points[1] === point) {
+						return this.points[0];
+					} else {
+						return null;
+					}
+				}
+
+				// Traverses a wall and marks the direction as traversed.
+				traverse(point0, point1) {
+					if (point0 === this.points[0] && point1 === this.points[1]) {
+						this.traversed_down = true;
+						return point1;
+					} else if (point0 === this.points[1] && point1 === this.points[0]) {
+						this.traversed_up = true;
+						return point1;
+					} else {
+						return null;
+					}
+				}
+
+				// Returns true if wall has already been traversed in given
+				// direction.
+				traversed(point0, point1) {
+					if (point0 === this.points[0] && point1 === this.points[1]) {
+						return this.traversed_down;
+					} else if (point0 === this.points[1] && point1 === this.points[0]) {
+						return this.traversed_up;
+					} else {
+						return null;
+					}
+				}
+
+				// returns a string representing the wall
+				toString() {
+					return `${this.points[0].toString()}:${this.points[1].toString()}`;
+				}
+
+				// Each wall has one or two cells (it's possible that
+				// an edge wall may have only one cell).  This will
+				// return "undefined" if there is no neighbor, otherwise it
+				// will return the neighbor given a reference to one cell.
+				neighbor(cell) {
+					return this.cells[0] === cell ? this.cells[1] : this.cells[0];
+				}
+
+				// Helper to get the length of a wall
+				length() {
+					return this.points[0].distance_to(this.points[1]);
+				}
+
+				// Get the angle of the wall
+				angle() {
+					return this.points[0].angle_to(this.points[1]);
+				}
+			}
+
+			// Cells have a set of walls along with a few other pieces of
+			// information that are used while generating a maze.
+			// Generally, a permutation of wall directions and a pointer to
+			// the "current" item in the permutation list.
+
+			class Cell {
+				constructor(walls) {
+					this.walls = walls;
+					walls.forEach(wall => wall.cells.push(this));
+					this.perm = random_perm(this.walls.length);
+					this.current_perm = 0;
+					this.entry_wall = undefined;
+					this.depth = undefined;
+					// Used in drunk walk algorithm
+					this.serial = undefined;
+				}
+
+				// Returns a point representing the exact center of the cell.
+				center() {
+					const sum = this.walls.reduce((acc, wall) => ({
+						x: acc.x + wall.points[0].x + wall.points[1].x,
+						y: acc.y + wall.points[0].y + wall.points[1].y
+					}), {x: 0, y: 0});
+					
+					return new Point(
+						sum.x / (this.walls.length * 2),
+						sum.y / (this.walls.length * 2)
+					);
+				}
+
+				// Return a list of all vertices of a cell, in order
+				vertices() {
+					const points = [];
+					// I need to pick only a single point from each wall, and it
+					// will be the point that isn't in the next wall.
+					for (let i = 0; i < this.walls.length; i++) {
+						const this_wall = this.walls[i];
+						const next_wall = this.walls[(i + 1) % this.walls.length];
+						if (this_wall.points[0] !== next_wall.points[0] && this_wall.points[0] !== next_wall.points[1]) {
+							points.push(this_wall.points[0]);
+						} else {
+							points.push(this_wall.points[1]);
+						}
+					}
+					return points;
+				}
+
+				// Return a list of neighboring cells
+				neighbors() {
+					return this.walls
+						.map(wall => wall.neighbor(this))
+						.filter(neighbor => neighbor);
+				}
+
+				// Return a list of neighboring cells that haven't been visited
+				unvisited_neighbors() {
+					return this.walls
+						.map(wall => wall.neighbor(this))
+						.filter(neighbor => neighbor && !neighbor.visited());
+				}
+
+				visited() {
+					return this.walls.some(wall => wall.is_open());
+				}
+			}
+
+			// A maze is a collection of cells with a path through them.
+			// It is two graphs that are interconnected - one which is a
+			// set of all walls (close and open) and the other a path
+			// through the open walls.  This data structure holds
+			// everything of interest about the maze.
+			class Maze {
+				static base_styles = {};
+				static maze_styles = {};
+
+				constructor(xsize, ysize, base_style, maze_style) {
+					// General data and accessors
+					this.points = [];
+					this.walls = [];
+					this.cells = [];
+					this.start_point = null;
+					this.end_point = null;
+					this.start_wall = null;
+					this.end_wall = null;
+					this.max_depth = null;
+					this.end_depth = null;
+
+					this.base_style = Maze.base_styles_info[base_style];
+					if (!this.base_style) {
+						throw new Error(`Unknown base style: ${base_style}`);
+					}
+					this.maze_style = Maze.maze_styles_info[maze_style];
+					if (!this.maze_style) {
+						throw new Error(`Unknown maze style: ${maze_style}`);
+					}
+
+					if (xsize < this.maze_style.min_xsize) {
+						throw new Error(`Minimum xsize is ${this.maze_style.min_xsize}`);
+					}
+					if (ysize < this.maze_style.min_ysize) {
+						throw new Error(`Minimum ysize is ${this.maze_style.min_ysize}`);
+					}
+
+					this.xsize = xsize * this.base_style.x_multiplier;
+					this.ysize = ysize * this.base_style.y_multiplier;
+
+					// Now, we'll initialize the maze.  First, set up the cells
+					// according to the "base style".
+					this.base_style.algo.call(this, this.xsize, this.ysize, this.points, this.walls);
+					this.sort_walls_for_points(this.points);
+					// We now have a complete set of points and walls, we need to
+					// walk that data structure and determine a set of cells.
+					// In graph parlance, points == vertices, walls == edges, and
+					// cells == faces.
+					// There's a better more efficient way to do this - figure it
+					// out later.
+					// TODO: figure out a more efficient way to do this
+					for (const point of this.points) {
+						const faces = point.find_faces(this.base_style.max_face_size);
+						this.cells = this.cells.concat(faces);
+					}
+					// At this point, we're ready to actually make a maze.  Get
+					// the start and end cells, then generate the maze.
+					this.start_wall = this.find_start_wall(this.points);
+					this.end_wall = this.find_end_wall(this.points);
+					this.maze_style.algo.call(this);
+					// Purely for aesthetics, open the corners
+					this.open_corners();
+					// And set the max depth and end depth, which are useful for
+					// rendering.
+					this.find_max_depth();
+					this.end_depth = this.end_cell().depth;
+					// Split the walls into two sets
+					this.set_wall_sets();
+				}
+
+				find_depth(cell, entry_wall, depth) {
+					cell.depth = depth;
+					cell.entry_wall = entry_wall;
+					for (const wall of cell.walls) {
+						if (wall !== entry_wall && wall.is_open()) {
+							this.find_depth(wall.neighbor(cell), wall, depth + 1);
+						}
+					}
+				}
+
+				find_max_depth() {
+					this.max_depth = Math.max(...this.cells.map(cell => cell.depth || 0));
+					return this.max_depth;
+				}
+
+				start_cell() {
+					return this.start_wall.cells[0];
+				}
+
+				end_cell() {
+					return this.end_wall.cells[0];
+				}
+
+				sort_walls_for_points(points) {
+					points.forEach(point => point.sort_walls());
+				}
+
+				// Find the upper left starting wall
+				find_start_wall(points) {
+					// First, try to find a horizontal wall
+					for (const wall of this.start_point.walls) {
+						if (wall.cells.length === 1 && !wall.is_open() && wall.other_end(this.start_point).y === this.start_point.y) {
+							return wall;
+						}
+					}
+					// If that doesn't work, find one that is at the upper left
+					for (const wall of this.start_point.walls) {
+						if (wall.cells.length === 1 && !wall.is_open() && wall.other_end(this.start_point).x <= this.start_point.x) {
+							return wall;
+						}
+					}
+					// And if that doesn't work, grab the first one that I can
+					for (const wall of this.start_point.walls) {
+						if (wall.cells.length === 1 && !wall.is_open()) {
+							return wall;
+						}
+					}
+				}
+
+				// Find the lower right ending wall
+				find_end_wall(points) {
+					// First, try to find one that's flat on the bottom
+					for (const wall of this.end_point.walls) {
+						if (wall.cells.length === 1 && !wall.is_open() && wall.other_end(this.end_point).y === this.end_point.y) {
+							return wall;
+						}
+					}
+					// If that doesn't work, try to find one that's at the lower right
+					for (const wall of this.end_point.walls) {
+						if (wall.cells.length === 1 && !wall.is_open() && wall.other_end(this.end_point).x >= this.end_point.x) {
+							return wall;
+						}
+					}
+					// And if that doesn't work just grab one
+					for (let k = this.end_point.walls.length - 1; k >= 0; k--) {
+						const wall = this.end_point.walls[k];
+						if (wall.cells.length === 1 && !wall.is_open()) {
+							return wall;
+						}
+					}
+				}
+
+				// Opens the corners - knocks down walls to create a start and
+				// end for the maze.
+				open_corners() {
+					// open opposite corners
+					this.start_wall.open();
+					this.end_wall.open();
+				}
+
+				// Sets the "set" for the walls on each side of the
+				// entrance/exit
+				set_wall_sets() {
+					const find_wall_set = (starting_point, orig_wall, set) => {
+						for (const wall of starting_point.walls) {
+							if (wall !== orig_wall && !wall.is_open()) {
+								wall.set = set;
+								const other_end = wall.other_end(starting_point);
+								find_wall_set(other_end, wall, set);
+							}
+						}
+					};
+
+					find_wall_set(this.start_wall.points[0], null, 0);
+					find_wall_set(this.start_wall.points[1], null, 1);
+				}
+
+				// Advanced unicursal algorithm for non-rectangular maze types
+				unicursal_advanced() {
+					// First, make sure all walls are closed
+					for (const wall of this.walls) {
+						wall.close();
+					}
+					
+					// Use a graph-based approach to find Hamiltonian path
+					const startCell = this.start_cell();
+					const endCell = this.end_cell();
+					const allCells = new Set(this.cells);
+					
+					// Try to find a Hamiltonian path using different strategies
+					const findPath = (current, visited, path, strategy = 0) => {
+						visited.add(current);
+						path.push(current);
+						
+						// If we've visited all cells and we're at the end, success!
+						if (visited.size === allCells.size && current === endCell) {
+							return true;
+						}
+						
+						// If we've visited all cells but not at the end, backtrack
+						if (visited.size === allCells.size) {
+							visited.delete(current);
+							path.pop();
+							return false;
+						}
+						
+						// Get unvisited neighbors sorted by heuristic
+						let neighbors = current.walls
+							.map(wall => wall.neighbor(current))
+							.filter(n => n && !visited.has(n));
+						
+						// Apply different sorting strategies
+						if (strategy === 0) {
+							// Strategy 0: Prioritize cells with fewer unvisited neighbors
+							neighbors.sort((a, b) => {
+								const aUnvisited = a.walls.filter(w => {
+									const n = w.neighbor(a);
+									return n && !visited.has(n);
+								}).length;
+								const bUnvisited = b.walls.filter(w => {
+									const n = w.neighbor(b);
+									return n && !visited.has(n);
+								}).length;
+								
+								// Also consider distance to end cell
+								const aDist = Math.abs(a.center().x - endCell.center().x) + 
+											 Math.abs(a.center().y - endCell.center().y);
+								const bDist = Math.abs(b.center().x - endCell.center().x) + 
+											 Math.abs(b.center().y - endCell.center().y);
+								
+								// Prioritize cells with fewer options and closer to end
+								return (aUnvisited - bUnvisited) || (aDist - bDist);
+							});
+						} else if (strategy === 1) {
+							// Strategy 1: Random order with slight bias toward end
+							neighbors.sort((a, b) => {
+								const aDist = Math.abs(a.center().x - endCell.center().x) + 
+											 Math.abs(a.center().y - endCell.center().y);
+								const bDist = Math.abs(b.center().x - endCell.center().x) + 
+											 Math.abs(b.center().y - endCell.center().y);
+								return (aDist - bDist) + (Math.random() - 0.5) * 10;
+							});
+						} else {
+							// Strategy 2: Pure random
+							for (let i = neighbors.length - 1; i > 0; i--) {
+								const j = Math.floor(Math.random() * (i + 1));
+								[neighbors[i], neighbors[j]] = [neighbors[j], neighbors[i]];
+							}
+						}
+						
+						// Try each neighbor
+						for (const neighbor of neighbors) {
+							if (findPath(neighbor, visited, path)) {
+								return true;
+							}
+						}
+						
+						// Backtrack
+						visited.delete(current);
+						path.pop();
+						return false;
+					};
+					
+					// Try multiple strategies
+					let success = false;
+					let finalPath = null;
+					
+					for (let strategy = 0; strategy < 3 && !success; strategy++) {
+						const path = [];
+						const visited = new Set();
+						
+						if (findPath(startCell, visited, path, strategy)) {
+							success = true;
+							finalPath = path;
+						}
+					}
+					
+					if (success && finalPath) {
+						// Success! Open walls along the path
+						for (let i = 0; i < finalPath.length - 1; i++) {
+							const currentCell = finalPath[i];
+							const nextCell = finalPath[i + 1];
+							
+							const connectingWall = currentCell.walls.find(wall => 
+								wall.neighbor(currentCell) === nextCell
+							);
+							
+							if (connectingWall) {
+								connectingWall.open();
+								currentCell.depth = i;
+								currentCell.entry_wall = (i === 0) ? null : 
+									finalPath[i-1].walls.find(w => w.neighbor(finalPath[i-1]) === currentCell);
+							}
+						}
+						
+						// Set depth for the last cell
+						finalPath[finalPath.length - 1].depth = finalPath.length - 1;
+						finalPath[finalPath.length - 1].entry_wall = 
+							finalPath[finalPath.length - 2].walls.find(w => 
+								w.neighbor(finalPath[finalPath.length - 2]) === finalPath[finalPath.length - 1]
+							);
+					} else {
+						// Last resort: try the original backtracking algorithm with limited depth
+						console.warn("Advanced algorithm failed, falling back to limited backtracking");
+						this.unicursal_limited_backtrack();
+					}
+				}
+
+				// Limited backtracking as final fallback
+				unicursal_limited_backtrack() {
+					// Reset all walls
+					for (const wall of this.walls) {
+						wall.close();
+					}
+					
+					const endCell = this.end_cell();
+					const maxDepth = this.cells.length - 1;
+					let attempts = 0;
+					const maxAttempts = 100; // Prevent infinite loops
+					
+					const recursiveMaze = (cell, entryWall, depth) => {
+						attempts++;
+						if (attempts > maxAttempts * this.cells.length) {
+							return false; // Give up to prevent hanging
+						}
+						
+						cell.depth = depth;
+						cell.entry_wall = entryWall;
+						
+						// Check if this is the end
+						if (cell === endCell) {
+							return depth === maxDepth;
+						}
+						
+						// Shuffle the walls for this attempt
+						const shuffledIndices = [...Array(cell.walls.length).keys()];
+						for (let i = shuffledIndices.length - 1; i > 0; i--) {
+							const j = Math.floor(Math.random() * (i + 1));
+							[shuffledIndices[i], shuffledIndices[j]] = [shuffledIndices[j], shuffledIndices[i]];
+						}
+						
+						// Try each wall in random order
+						for (const wallIndex of shuffledIndices) {
+							const wall = cell.walls[wallIndex];
+							const neighbor = wall.neighbor(cell);
+							if (neighbor && !neighbor.visited()) {
+								wall.open();
+								if (recursiveMaze(neighbor, wall, depth + 1)) {
+									return true;
+								}
+								wall.close();
+							}
+						}
+						
+						return false;
+					};
+					
+					const success = recursiveMaze(this.start_cell(), null, 0);
+					if (!success) {
+						throw new Error("Cannot create unicursal maze with these parameters - even limited backtracking failed");
+					}
+				}
+			}
+
+			// To create a maze, we need to move around until we're back to
+			// the original point.  There's enough information stored in
+			// each cell to perform this algorithm non-recursively in a
+			// while loop.
+			// If performed recursively, this algorithm is simple...
+			Maze.maze_styles.recursive = function() {
+				const recursive_maze = (cell, entry_wall, depth) => {
+					cell.depth = depth;
+					cell.entry_wall = entry_wall;
+					// Now, go through the surrounding cells and recurse
+					for (let k = 0; k < cell.perm.length; k++) {
+						const wall_num = cell.perm[k];
+						const neighbor = cell.walls[wall_num].neighbor(cell);
+						if (neighbor && !neighbor.visited()) {
+							cell.walls[wall_num].open();
+							recursive_maze(neighbor, cell.walls[wall_num], depth + 1);
+						}
+					}
+				};
+
+				recursive_maze(this.start_cell(), null, 0);
+			};
+
+			// This is Prim's algorithm.  The idea is to start at a random
+			// location (or at "the starting point", it ultimately won't
+			// matter) and simply add cells one at a time to the current
+			// maze in a random order.  Basically, any cell that's touching
+			// an existing maze cell is fair game for attaching to the
+			// maze.
+			// The "official" way of doing this is to separate the maze
+			// into three cell types: "in", "out", and "frontier".  "in"
+			// cells are part of the maze, "frontier" cells are those which
+			// are next to an "in" cell, and "out" are all others.  On each
+			// cycle a frontier cell is chosen at random, attached to the
+			// maze, and removed from the list of frontier cells.  All of
+			// its neighbors which are "out" then become frontier cells and
+			// the cycle is repeated.  It stops when there are no more
+			// frontier cells.
+			//
+			// There's no need for recursion.
+			Maze.maze_styles.prim = function() {
+
+				var frontier_cells = new Array;
+
+				// Doing this officially, start at a random location
+				var start = this.cells[Math.floor(Math.random() * this.cells.length)];
+				//var start = this.start_cell();
+
+				frontier_cells = start.unvisited_neighbors();
+
+				while (frontier_cells.length > 0) {
+					var next_cell = frontier_cells[Math.floor(Math.random() * frontier_cells.length)];
+					// My reading of Prim's algorithm is that we always
+					// connect back to the first cell for which this was a
+					// frontier.  Oh well.  I'd rather just make it random.
+					var visited_neighbor_walls = new Array;
+					var unvisited_neighbors = new Array;
+					for (var i=0 ; i<next_cell.walls.length ; i++) {
+						var this_wall = next_cell.walls[i];
+						var this_neighbor = this_wall.neighbor(next_cell);
+						if (this_neighbor) {
+							if (this_neighbor.visited()) {
+								visited_neighbor_walls.push(this_wall);
+							} else {
+								unvisited_neighbors.push(this_neighbor);
+							}
+						}
+					}
+					// now, we have a list of visited neighbors and a list of
+					// unvisited neighbors.  Unvisited neighbors get added to
+					// the frontier list while one of the visited neighbors
+					// will be the lucky neighbor to which we'll connect.
+					if (visited_neighbor_walls.length) {
+						var connect_to_num = Math.floor(Math.random() * visited_neighbor_walls.length);
+						var connect_to_wall = visited_neighbor_walls[connect_to_num];
+					} else {
+						// There are no visited neighbors, which will only occur
+						// when we're at the start.
+						for (var connect_to_num=0 ; connect_to_num < next_cell.walls.length ; connect_to_num++) {
+							if (next_cell.walls[connect_to_num].neighbor(next_cell) == start) {
+								var connect_to_wall = next_cell.walls[connect_to_num];
+								break;
+							}
+						}
+					}
+
+					connect_to_wall.open();
+
+					// Remove this cell from the frontier list
+					for (var i = 0 ; i < frontier_cells.length ; i++) {
+						if (frontier_cells[i] == next_cell) {
+							frontier_cells.splice(i,1);
+							break;
+						}
+					}
+
+					// And add all unvisited neighbors to the frontier list
+					// (if they're not already there)
+					for (var i = 0 ; i < unvisited_neighbors.length ; i++) {
+						var found = false;
+						for (var j = 0 ; j < frontier_cells.length ; j++) {
+							if (frontier_cells[j] == unvisited_neighbors[i]) {
+								found = true;
+								break;
+							}
+						}
+						if (!found) {
+							frontier_cells.push(unvisited_neighbors[i]);
+						}
+					}
+				}
+
+				// This needs to have depth calculated independently
+				this.find_depth(this.start_cell(), null, 0);
+			}
+
+			// Like Prim's algorithm, but each "frontier" cell adds a path
+			// each cycle.  In this case, a frontier cell is one in which
+			// there are neighbors that aren't yet part of the maze.  When
+			// a cell has no more unvisited neighbors, it drops out of the
+			// frontier list.
+			Maze.maze_styles.bacterial = function() {
+
+				var frontier_cells = new Array;
+
+				// Doing this officially, start at a random location
+				var start = this.cells[Math.floor(Math.random() * this.cells.length)];
+				//var start = this.start_cell();
+
+				frontier_cells = [start];
+
+				while (frontier_cells.length > 0) {
+					var to_be_removed = new Array;
+
+					var current_frontier_length = frontier_cells.length;
+					var my_order = random_perm(current_frontier_length);
+
+					for (var k = 0 ; k < current_frontier_length ; k++) {
+
+						var next_cell = frontier_cells[my_order[k]];
+
+						var unvisited_neighbor_walls = new Array;
+
+						for (var i=0 ; i<next_cell.walls.length ; i++) {
+							var this_wall = next_cell.walls[i];
+							var this_neighbor = this_wall.neighbor(next_cell);
+							if (this_neighbor && !this_neighbor.visited()) {
+								unvisited_neighbor_walls.push([this_neighbor,this_wall]);
+							}
+						}
+
+						if (unvisited_neighbor_walls.length == 0) {
+							to_be_removed.push(my_order[k]);
+						} else {
+							// Choose one at random and move to it, and add it
+							// to the frontier list.
+							var item = unvisited_neighbor_walls[Math.floor(Math.random() * unvisited_neighbor_walls.length)];
+							var this_neighbor = item[0];
+							var this_wall = item[1];
+							this_wall.open();
+							frontier_cells.push(this_neighbor);
+						}
+					}
+
+					var remove_num;
+
+					to_be_removed.sort(function(a, b) { return a - b; });
+
+					// Remove frontier cells that have no unvisited neighbors
+					while (to_be_removed.length > 0) {
+						var remove_num = to_be_removed.pop();
+						frontier_cells.splice(remove_num,1);
+					}
+				}
+
+				// This needs to have depth calculated independently
+				this.find_depth(this.start_cell(), null, 0);
+			}
+
+			// My unicursal algorithm doesn't work well yet.  It sometimes
+			// works.
+			//
+			// Odd way to make a maze - this is really a space filling
+			// curve.  The idea of this is to have one long path from
+			// start to finish with no dead ends.  The way to do this
+			// (or at least the way I'll do it) is that each time the maze
+			// touches a side or an existing path we have to check to make
+			// sure we didn't cut off any cells.  If we did, we backtrack
+			// by one cell, closing the entry wall.  In that case, after
+			// backtracking we need to next move to cell that will move us
+			// into the area that isn't filled - a wall between the
+			// original entry wall and the exit wall.  If there is none we
+			// need to backtrack again until we can find one.
+			Maze.maze_styles.unicursal_better_but_nonfunctional = function() {
+				var end_cell = this.end_cell();
+
+				function check_neighbor(cell,entry_wall) {
+					if (!cell || cell == end_cell) {
+						return false;
+					} else {
+						var map = new Array(cell.walls.length);
+						cell.walls.forEach(function(wall,index,arr) {
+							var neighbor = wall.neighbor(cell);
+							map[index] = (!neighbor || neighbor.visited()) ? 'v' : 'u';
+						});
+						if (map.filter(function(x) { return x=='u'; }).length < 2) {
+							// This one only has a single way out
+							return true;
+						} else {
+							return false;
+						}
+					}
+				}
+
+				function recursive_maze(cell,entry_wall,depth) {
+					cell.depth=depth;
+					cell.entry_wall=entry_wall;
+					// Let's see if we're touching a cell that is either
+					// on the outside or is already part of the path,
+					// ignoring the cell from whence we came.
+					var pattern = new Array(cell.perm.length);
+					var must_visit = new Array(cell.perm.length);
+					for (var k=0 ; k<cell.walls.length ; k++) {
+						var neighbor = cell.walls[k].neighbor(cell);
+						pattern[k] = (!neighbor || neighbor.visited()) ? 'v' : 'u';
+						must_visit[k] = check_neighbor(neighbor, cell.walls[k]);
+					}
+					var must_visit_count = must_visit.filter(function(x) { return x; }).length;
+					if (must_visit_count > 1) {
+						// More than one "must visit cell", must backtrack
+						return true;
+					} else if (must_visit_count == 1) {
+						// Must visit this cell
+						var wall_num = must_visit.indexOf(true);
+						var neighbor = cell.walls[wall_num].neighbor(cell);
+						cell.walls[wall_num].open();
+						var backtrack = arguments.callee(neighbor,cell.walls[wall_num],depth+1);
+						if (backtrack) {
+							cell.walls[wall_num].close();
+							return false;
+						}
+					} else if (pattern.join('').match(/(v+|u+)/g).length >= 4) {
+						// We're touching an outside wall or another
+						// part of the path, make sure we didn't just
+						// cut off some cells.  If we did cut off some
+						// cells, there will be a closed path of walls
+						// around the cells.  If that closed path
+						// includes the "exit cell", it should be
+						// ignored.  If it doesn't include the exit
+						// cell, it'll be enclosed and we'll backtrack.
+						// There is likely a way to determine this based
+						// on whether the path is clockwise or CCW
+						// depending on the relationship between the
+						// current cell and the touched cell/wall, but
+						// I'll figure that out later.
+						//
+						// A little later: This might not completely solve
+						// it, but if we run into another wall we can
+						// determine if this block cuts a space into two
+						// pieces.  This is a dirt simple computation -
+						// between the current wall and the entry wall
+						// there should be closed walls with unvisited
+						// neighbor cells on each side.  The only
+						// difference is if we're at the end cell, in
+						// which case any unvisited neighbor cells will
+						// cause a backtrack.
+						//
+						// More simply stated, if we start at 0 and go
+						// through all the walls on the current cell,
+						// we may find alternating sections of visited
+						// cell/outer wall, unvisited cell, visited
+						// cell/outer wall, unvisited cell.  If we find
+						// that pattern, we backtrack.
+						//
+						// Okay, more.  From the current cell, we need to
+						// determine which cell to visit next.  Any other
+						// neighboring unvisited cells should have at least
+						// two walls that are on unvisited cells, and those
+						// two walls should share one end point.  So if the
+						// current square causes any of its neighbors to have
+						// only one openable wall we need to backtrack.
+						return true;
+					}
+					// If it's the last cell, we backtrack if there
+					// are any unvisited cells around it.
+					if (cell == end_cell) {
+						if (pattern.indexOf('u') > -1) {
+							return true;
+						}
+					} else {
+						// If it's not the last cell and it's a dead end, then
+						// we backtrack
+						if (pattern.join('').match(/^v+$/)) {
+							return true;
+						}
+					}
+
+					var backtracked = false;
+					var visited_elsewhere = false;
+
+					// Now, go through the surrounding cells and recurse
+					var possible_walls = [];
+					for (var k=0 ; k<cell.perm.length ; k++) {
+						var wall_num = cell.perm[k];
+						if (pattern[wall_num] == 'u') {
+							var neighbor = cell.walls[wall_num].neighbor(cell);
+							cell.walls[wall_num].open();
+							var backtrack = arguments.callee(neighbor,cell.walls[wall_num],depth+1);
+							if (backtrack) {
+								cell.walls[wall_num].close();
+								backtracked = true;
+							} else {
+								visited_elsewhere = true;
+							}
+						}
+					}
+
+					if (!visited_elsewhere && backtracked) {
+						return true;
+					} else {
+						// Don't backtrack
+						return false;
+					}
+				}
+
+				recursive_maze(this.start_cell(),null,0);
+			}
+
+			// Optimal unicursal maze algorithm using a guaranteed linear-time approach
+			// This creates a single path that visits every cell exactly once.
+			Maze.maze_styles.unicursal = function() {
+				const startCell = this.start_cell();
+				const endCell = this.end_cell();
+				const visited = new Set();
+				const path = [];
+				
+				// Build spanning tree iteratively to avoid stack overflow
+				const parent = new Map();
+				const stack = [startCell];
+				visited.add(startCell);
+				
+				while (stack.length > 0) {
+					const cell = stack.pop();
+					
+					// Randomize neighbor order
+					const walls = [...cell.walls];
+					for (let i = walls.length - 1; i > 0; i--) {
+						const j = Math.floor(Math.random() * (i + 1));
+						[walls[i], walls[j]] = [walls[j], walls[i]];
+					}
+					
+					for (const wall of walls) {
+						const neighbor = wall.neighbor(cell);
+						if (neighbor && !visited.has(neighbor)) {
+							parent.set(neighbor, cell);
+							visited.add(neighbor);
+							stack.push(neighbor);
+						}
+					}
+				}
+				
+				// Build path iteratively following the spanning tree with randomization
+				visited.clear();
+				const buildStack = [{cell: startCell, backtrack: false}];
+				
+				while (buildStack.length > 0) {
+					const {cell, backtrack} = buildStack.pop();
+					
+					if (backtrack) {
+						// We're backtracking, only add if we haven't seen it
+						if (!visited.has(cell)) {
+							path.push(cell);
+							visited.add(cell);
+						}
+						continue;
+					}
+					
+					// Add current cell to path
+					if (!visited.has(cell)) {
+						path.push(cell);
+						visited.add(cell);
+					}
+					
+					// Get unvisited neighbors
+					const unvisitedNeighbors = [];
+					for (const wall of cell.walls) {
+						const neighbor = wall.neighbor(cell);
+						if (neighbor && !visited.has(neighbor)) {
+							// Prioritize spanning tree edges
+							const isTreeEdge = parent.get(neighbor) === cell || parent.get(cell) === neighbor;
+							unvisitedNeighbors.push({
+								neighbor,
+								priority: isTreeEdge ? Math.random() + 1 : Math.random()
+							});
+						}
+					}
+					
+					// Sort by priority (tree edges first, then random)
+					unvisitedNeighbors.sort((a, b) => b.priority - a.priority);
+					
+					// Push neighbors to stack in reverse order so highest priority is processed first
+					for (let i = unvisitedNeighbors.length - 1; i >= 0; i--) {
+						buildStack.push({cell: unvisitedNeighbors[i].neighbor, backtrack: false});
+					}
+				}
+				
+				// Ensure we have all cells (shouldn't be needed with spanning tree)
+				if (path.length < this.cells.length) {
+					for (const cell of this.cells) {
+						if (!visited.has(cell)) {
+							path.push(cell);
+						}
+					}
+				}
+				
+				// Ensure end cell is at the end of the path
+				const endIndex = path.indexOf(endCell);
+				if (endIndex !== -1 && endIndex !== path.length - 1) {
+					// Move end cell to the end
+					path.splice(endIndex, 1);
+					path.push(endCell);
+				}
+				
+				// Open walls along the path
+				for (let i = 0; i < path.length - 1; i++) {
+					const currentCell = path[i];
+					const nextCell = path[i + 1];
+					
+					// Find connecting wall
+					for (const wall of currentCell.walls) {
+						if (wall.neighbor(currentCell) === nextCell) {
+							wall.open();
+							break;
+						}
+					}
+				}
+				
+				// Set depth values for solution finding
+				for (let i = 0; i < path.length; i++) {
+					const cell = path[i];
+					cell.depth = i;
+					if (i > 0) {
+						const prevCell = path[i - 1];
+						cell.entry_wall = cell.walls.find(w => w.neighbor(cell) === prevCell);
+					} else {
+						cell.entry_wall = null;
+					}
+				}
+			};
+
+			// Create a maze using the drunk walk algorithm.  In this
+			// algorithm, we create random segments that grow like the
+			// recursive algorithm above until they connect to another
+			// existing segment.  Each cell has a "serial" number that
+			// specifies which segment it belongs to, so as a segment grows
+			// it can see if it's touching "self" or "other".  It will
+			// connect to "other" and quit growing.
+			Maze.maze_styles.drunk_walk = function() {
+				function drunk_walk(cell, entry_wall, serial, depth) {
+					pieces_left--;
+					cell.serial = serial;
+					if (depth==0) return false;
+					for (var k=0 ; k<cell.perm.length ; k++) {
+						var wall_num = cell.perm[k];
+						var wall = cell.walls[wall_num];
+						if (wall != entry_wall && !wall.is_open()) {
+							var neighbor = wall.neighbor(cell);
+							if (neighbor) {
+								if (!neighbor.serial) {
+									wall.open();
+									var ret=arguments.callee(neighbor,wall,serial,depth-1);
+									if (!ret) return false;
+								} else if (neighbor.serial != serial) {
+									wall.open();
+									return false;
+								}
+							}
+						}
+					}
+					return true;
+				}
+
+				// Note that this is a scoped variable - the "drunk_walk"
+				// function refers to it.
+				var pieces_left = this.cells.length;
+
+				// Note that this is declared here but the drunk_walk
+				// function has "serial" as an argument, also.
+				var serial = 1;
+
+				// Grow an initial segment starting at a random location.
+				// The length of the segment is up to 1/10th of the
+				// available cells + 5.
+				drunk_walk(this.cells[Math.floor(Math.random()*pieces_left)], null, serial++, Math.floor(Math.random()*pieces_left/10)+5);
+
+				// Now, keep growing segments until we run out of pieces
+				while (pieces_left>0) {
+					var next_start=Math.floor(Math.random()*pieces_left)+1;
+					var empty_found=0, i;
+					for (i=0 ; i<this.cells.length ; i++) {
+						if (!this.cells[i].serial) {
+							empty_found++;
+							if (empty_found >= next_start) {
+								drunk_walk(this.cells[i], null, serial++, 99999999);
+								break;
+							}
+						}
+					}
+				}
+
+				this.find_depth(this.start_cell(), null, 0);
+			}
+
+			// Recursively finds the depths of all cells given a starting
+			// point.  Make sure to do this before opening the start and
+			// end.  This will also point all "entry walls" to the
+			// beginning.
+
+			// This will create a simple square maze
+			Maze.base_styles.square = function(xsize,ysize,all_points,all_walls) {
+				// points_tracker[x][y] = point - this exists only as a tool to
+				// keep track of points for wall building.
+				var points_tracker = Array(xsize+1);
+
+				for (var x=0 ; x<= xsize ; x++) {
+					points_tracker[x] = Array(ysize+1);
+					for (var y=0 ; y<= ysize ; y++) {
+						points_tracker[x][y] = new Point(x,y);
+						all_points.push(points_tracker[x][y]);
+						// Build vertical walls
+						if (y>0) {
+							all_walls.push(new Wall(points_tracker[x][y-1], points_tracker[x][y]));
+						}
+						// Build horizontal walls
+						if (x>0) {
+							all_walls.push(new Wall(points_tracker[x-1][y],points_tracker[x][y]));
+						}
+					}
+				}
+
+				// Last, set the start and end points
+				this.start_point = points_tracker[0][0];
+				this.end_point = points_tracker[xsize][ysize];
+			}
+
+			// Triangle maze - on odd rows the points are in odd columns,
+			// in even rows the points are in even columns.
+			Maze.base_styles.triangle = function(xsize,ysize,all_points,all_walls) {
+				// points_tracker[x][y] = point - this exists only as a tool to
+				// keep track of points for wall building.
+				var points_tracker = Array(xsize+1);
+
+				// First, make the points - even lines/cols
+				for (var x = 0 ; x < xsize+1 ; x += 2) {
+					points_tracker[x] = Array(ysize+1);
+					for (var y = 0 ; y < ysize+1 ; y += 2) {
+						points_tracker[x][y] = new Point(x,y);
+						all_points.push(points_tracker[x][y]);
+						// Build horizontal walls
+						if (x>0) {
+							all_walls.push(new Wall(points_tracker[x-2][y],points_tracker[x][y]));
+						}
+					}
+				}
+
+				// Next, make the points - odd lines/cols
+				for (var x = 1 ; x < xsize+1 ; x += 2) {
+					points_tracker[x] = Array(ysize+1);
+					for (var y = 1 ; y < ysize+1 ; y += 2) {
+						points_tracker[x][y] = new Point(x,y);
+						all_points.push(points_tracker[x][y]);
+						// Build horizontal walls
+						if (x>1) {
+							all_walls.push(new Wall(points_tracker[x-2][y],points_tracker[x][y]));
+						}
+					}
+				}
+
+				// Now, make walls from even cols to odd cols
+				for (var x = 0 ; x < xsize ; x += 2) {
+					for (var y=0 ; y < ysize ; y += 2) {
+						if (points_tracker[x+1]) {
+							if (points_tracker[x+1][y+1]) {
+								all_walls.push(new Wall(points_tracker[x][y],points_tracker[x+1][y+1]));
+							}
+							if (points_tracker[x][y+2]) {
+								all_walls.push(new Wall(points_tracker[x+1][y+1],points_tracker[x][y+2]));
+							}
+						}
+						if (points_tracker[x+2]) {
+							if (points_tracker[x+1][y+1]) {
+								all_walls.push(new Wall(points_tracker[x+2][y],points_tracker[x+1][y+1]));
+							}
+							if (points_tracker[x+2][y+2]) {
+								all_walls.push(new Wall(points_tracker[x+1][y+1],points_tracker[x+2][y+2]));
+							}
+						}
+					}
+				}
+
+				// Last, set the start and end points
+				this.start_point = points_tracker[0][0];
+				for (var x=xsize ; x>0 ; x--) {
+					this.end_point = points_tracker[x][ysize];
+					if (this.end_point) { break; }
+				}
+			}
+
+			// Hexagonal maze
+			Maze.base_styles.hexagonal = function(xsize,ysize,all_points,all_walls) {
+				// Might have to adjust xsize - it should be 4+6*(k-1) wide,
+				// where k is the original xsize
+				this.xsize = 4 + 6 * (xsize - 1);
+				this.ysize = 2 * ysize;
+
+				xsize = this.xsize;
+				ysize = this.ysize;
+
+				// points_tracker[y][x] = point - this exists only as a tool to
+				// keep track of points for wall building.
+				var points_tracker = Array(ysize+1);
+
+				// First, make the points - even lines
+				for (var y = 0 ; y < ysize+1 ; y += 2) {
+					points_tracker[y] = Array(xsize+1);
+					for (var x = 1 ; x < xsize+1 ; x += 6) {
+						points_tracker[y][x] = new Point(x,y);
+						all_points.push(points_tracker[y][x]);
+						points_tracker[y][x+2] = new Point(x+2,y);
+						all_points.push(points_tracker[y][x]);
+						// Build horizontal walls
+						all_walls.push(new Wall(points_tracker[y][x],points_tracker[y][x+2]));
+					}
+				}
+
+				// Next, make the points - odd lines
+				for (var y = 1 ; y < ysize+1 ; y += 2) {
+					points_tracker[y] = Array(ysize+1);
+					// First, put a lone point at 0,0
+					points_tracker[y][0] = new Point(0,y);
+					all_points.push(points_tracker[y][0]);
+					// And another lone point at the end of the line
+					points_tracker[y][xsize] = new Point(xsize,y);
+					all_points.push(points_tracker[y][xsize]);
+					for (var x = 4 ; x < xsize ; x += 6) {
+						points_tracker[y][x] = new Point(x,y);
+						all_points.push(points_tracker[y][x]);
+						points_tracker[y][x+2] = new Point(x+2,y);
+						all_points.push(points_tracker[y][x]);
+						// Build horizontal walls
+						all_walls.push(new Wall(points_tracker[y][x],points_tracker[y][x+2]));
+					}
+				}
+
+				for (var y = 0 ; y < ysize ; y += 2) {
+					for (var x = 1 ; x < xsize ; x += 6) {
+						all_walls.push(new Wall(points_tracker[y][x],points_tracker[y+1][x-1]));
+						all_walls.push(new Wall(points_tracker[y+1][x-1],points_tracker[y+2][x]));
+						all_walls.push(new Wall(points_tracker[y][x+2],points_tracker[y+1][x+3]));
+						all_walls.push(new Wall(points_tracker[y+1][x+3],points_tracker[y+2][x+2]));
+					}
+				}
+
+				// Last, set the start and end points
+				this.start_point = points_tracker[0][1];
+				this.end_point = points_tracker[ysize][xsize-1];
+			}
+
+			// Diamond maze
+			Maze.base_styles.diamond = function(xsize,ysize,all_points,all_walls) {
+				// points_tracker[x][y] = point - this exists only as a tool to
+				// keep track of points for wall building.
+				var points_tracker = Array(xsize+1);
+
+				// First, make the points - even lines/odd cols
+				for (var x = 0 ; x < xsize+1 ; x += 2) {
+					points_tracker[x] = Array(ysize+1);
+					for (var y = 1 ; y < ysize+1 ; y += 2) {
+						points_tracker[x][y] = new Point(x,y);
+						all_points.push(points_tracker[x][y]);
+					}
+				}
+
+				// Next, make the points - odd lines/even cols
+				for (var x = 1 ; x < xsize+1 ; x += 2) {
+					points_tracker[x] = Array(ysize+1);
+					for (var y = 0 ; y < ysize+1 ; y += 2) {
+						points_tracker[x][y] = new Point(x,y);
+						all_points.push(points_tracker[x][y]);
+					}
+				}
+
+				for (var x = 1 ; x < xsize ; x += 2) {
+					for (var y = 0 ; y < ysize ; y += 2) {
+						all_walls.push(new Wall(points_tracker[x][y],points_tracker[x-1][y+1]));
+						all_walls.push(new Wall(points_tracker[x][y],points_tracker[x+1][y+1]));
+						all_walls.push(new Wall(points_tracker[x-1][y+1],points_tracker[x][y+2]));
+						all_walls.push(new Wall(points_tracker[x+1][y+1],points_tracker[x][y+2]));
+					}
+				}
+
+				// Last, set the start and end points
+				this.start_point = points_tracker[1][0];
+				this.end_point = points_tracker[xsize-1][ysize];
+			}
+
+			// This will create a square/triangle maze - each square is
+			// made of four triangles.
+			Maze.base_styles.squaretriangles = function(xsize,ysize,all_points,all_walls) {
+				// points_tracker[x][y] = point - this exists only as a tool to
+				// keep track of points for wall building.
+				var points_tracker = Array(xsize+1);
+
+				for (var x=0 ; x<= xsize ; x+=2) {
+					points_tracker[x] = Array(ysize+1);
+					if (x>0) {
+						points_tracker[x-1] = Array(ysize+1);
+					}
+					for (var y=0 ; y<= ysize ; y+=2) {
+						points_tracker[x][y] = new Point(x,y);
+						all_points.push(points_tracker[x][y]);
+						// Build vertical walls
+						if (y>0) {
+							all_walls.push(new Wall(points_tracker[x][y-2], points_tracker[x][y]));
+						}
+						// Build horizontal walls
+						if (x>0) {
+							all_walls.push(new Wall(points_tracker[x-2][y],points_tracker[x][y]));
+							// Build diagonal walls
+							if (y>0) {
+								points_tracker[x-1][y-1] = new Point(x-1,y-1);
+								all_points.push(points_tracker[x-1][y-1]);
+								all_walls.push(new Wall(points_tracker[x-1][y-1],points_tracker[x-2][y-2]));
+								all_walls.push(new Wall(points_tracker[x-1][y-1],points_tracker[x-2][y]));
+								all_walls.push(new Wall(points_tracker[x-1][y-1],points_tracker[x][y-2]));
+								all_walls.push(new Wall(points_tracker[x-1][y-1],points_tracker[x][y]));
+							}
+						}
+					}
+				}
+
+				// Last, set the start and end points
+				this.start_point = points_tracker[0][0];
+				this.end_point = points_tracker[xsize][ysize];
+			}
+
+			// This will create a snub square tiling, with squares at each
+			// corner.  I totally cheat, of course.  What I make is a
+			// set of perfect squares with every other square being cut
+			// into two right triangles, the direction depending on whether
+			// the row is odd or even.  I can then rotate the squares ever
+			// so slightly just right to make the triangles equilateral.
+			// Basically, we can think of the straight squares (starting in
+			// corners and then every other square) as being rotated CCW by
+			// 15 degrees.  This can be simplified to a set of x,y offsets
+			// depending on the location of the point, basically whether x
+			// and y are odd or even.  Furthermore, since it's a perfect
+			// square the offsets need only be computed one time and
+			// applied properly to each corner.
+			Maze.base_styles.snubsquare = function(xsize,ysize,all_points,all_walls) {
+				// Need to make sure xsize and ysize are odd
+				this.xsize = this.xsize | 1;
+				this.ysize = this.ysize | 1;
+
+				xsize = this.xsize;
+				ysize = this.ysize;
+
+				// Offsets
+				var upper_right_x_offset = Math.cos(60.0*Math.PI/180.0) - Math.cos(45.0*Math.PI/180.0);
+				var upper_right_y_offset = Math.sin(60.0*Math.PI/180.0) - Math.sin(45.0*Math.PI/180.0);
+				upper_right_x_offset /= Math.sqrt(2);
+				upper_right_y_offset /= Math.sqrt(2);
+
+				// offsets[x][y] where "x" and "y" are 0 or 1
+				var offsets = [
+					[
+					  { x: -upper_right_x_offset, y: -upper_right_y_offset }, // 0,0
+					  { x: -upper_right_y_offset, y: upper_right_x_offset }, // 0,1
+					],
+					[
+					  { x: upper_right_y_offset, y: -upper_right_x_offset }, // 1,0
+					  { x: upper_right_x_offset, y: upper_right_y_offset }, // 1,1
+					]
+				];
+
+				// Each square has to be moved toward the origin by twice this
+				// value for each square.  It's easy to work the math out.
+				// My method is a little ghetto, but I don't care.  It works
+				// and it's easy to understand.
+				var scale_offset = 1.0 - Math.cos(15.0*Math.PI/180.0);
+
+				// points_tracker[x][y] = point - this exists only as a tool to
+				// keep track of points for wall building.
+				var points_tracker = Array(xsize+1);
+
+				for (var x=0 ; x<= xsize ; x++) {
+					points_tracker[x] = Array(ysize+1);
+					for (var y=0 ; y<= ysize ; y++) {
+						points_tracker[x][y] = new Point(
+							x - (2*Math.floor(x/2.0)*scale_offset) + offsets[x&1][y&1].x,
+							y - (2*Math.floor(y/2.0)*scale_offset) + offsets[x&1][y&1].y);
+						all_points.push(points_tracker[x][y]);
+						// Build vertical walls
+						if (y>0) {
+							all_walls.push(new Wall(points_tracker[x][y-1], points_tracker[x][y]));
+						}
+						// Build horizontal walls
+						if (x>0) {
+							all_walls.push(new Wall(points_tracker[x-1][y],points_tracker[x][y]));
+						}
+						// Now, build diagonal walls where proper.  On even columns
+						// and odd rows, build a diagonal down to the left
+						if (x>0 && !(x&1) && y&1) {
+							all_walls.push(new Wall(points_tracker[x][y],points_tracker[x-1][y-1]));
+						}
+						// On odd columns and even rows, build a diagonal up
+						// to the left
+						if (x&1 && !(y&1) && y>0) {
+							all_walls.push(new Wall(points_tracker[x][y-1],points_tracker[x-1][y]));
+						}
+					}
+				}
+
+				// Last, set the start and end points
+				this.start_point = points_tracker[0][0];
+				this.end_point = points_tracker[xsize][ysize];
+
+				// Reset xsize and ysize to reflect actual size of maze
+				this.xsize = points_tracker[xsize][ysize].x;
+				this.ysize = points_tracker[xsize][ysize].y;
+			}
+
+			// Snub square tiling set at 45 degrees from the other way of doing it.
+			Maze.base_styles.snubsquare2 = function(xsize,ysize,all_points,all_walls) {
+				// Ensure that xsize and ysize are even - go up to next number
+				// if odd.
+				xsize = ((xsize + 1) | 1) - 1
+				ysize = ((ysize + 1) | 1) - 1
+
+				this.xsize = xsize;
+				this.ysize = ysize;
+
+				// Setting the recurring pattern on a 7x7 grid
+				xarraysize = xsize * 6 / 2 + 1;
+				yarraysize = ysize * 6 / 2 + 1;
+
+				// Offsets
+				var offsets = [
+					0,
+					.5,
+					Math.cos(30.0*Math.PI/180.0),
+					Math.cos(30.0*Math.PI/180.0) + .5,
+					Math.cos(30.0*Math.PI/180.0) + 1.0,
+					2 * Math.cos(30.0*Math.PI/180.0) + .5,
+					2 * Math.cos(30.0*Math.PI/180.0) + 1
+				];
+
+				var every_2_offset = offsets[6];
+
+				// points_tracker[x][y] = point - this exists only as a tool to
+				// keep track of points for wall building.
+				var points_tracker = Array(xarraysize+1);
+
+				for (var x=0 ; x<= xsize*3 ; x+=6) {
+					for (var j=0 ; j<6 ; j++) {
+						points_tracker[x+j] = Array(yarraysize+1);
+					}
+					for (var y=0 ; y<= ysize*3 ; y+=6) {
+						if (y>0) {
+							points_tracker[x][y-5] = new Point(x,y-5);
+							all_points.push(points_tracker[x][y-5]);
+							points_tracker[x][y-1] = new Point(x,y-1);
+							all_points.push(points_tracker[x][y-1]);
+							if (y>6) {
+								all_walls.push(new Wall(points_tracker[x][y-5], points_tracker[x][y-7]));
+							}
+						}
+						if (x>0) {
+							points_tracker[x-4][y] = new Point(x-4,y);
+							all_points.push(points_tracker[x-4][y]);
+							points_tracker[x-2][y] = new Point(x-2,y);
+							all_points.push(points_tracker[x-2][y]);
+							all_walls.push(new Wall(points_tracker[x-4][y], points_tracker[x-2][y]));
+							if (y>0) {
+								points_tracker[x-3][y-2] = new Point(x-3,y-2);
+								all_points.push(points_tracker[x-3][y-2]);
+								points_tracker[x-3][y-4] = new Point(x-3,y-4);
+								all_points.push(points_tracker[x-3][y-4]);
+								points_tracker[x-1][y-3] = new Point(x-1,y-3);
+								all_points.push(points_tracker[x-1][y-3]);
+								points_tracker[x-5][y-3] = new Point(x-5,y-3);
+								all_points.push(points_tracker[x-5][y-3]);
+								// build the walls
+								all_walls.push(new Wall(points_tracker[x][y-1], points_tracker[x-2][y]));
+								all_walls.push(new Wall(points_tracker[x][y-1], points_tracker[x-1][y-3]));
+								all_walls.push(new Wall(points_tracker[x][y-5], points_tracker[x-1][y-3]));
+								all_walls.push(new Wall(points_tracker[x][y-5], points_tracker[x-2][y-6]));
+
+								all_walls.push(new Wall(points_tracker[x-6][y-1], points_tracker[x-4][y]));
+								all_walls.push(new Wall(points_tracker[x-6][y-1], points_tracker[x-5][y-3]));
+								all_walls.push(new Wall(points_tracker[x-6][y-5], points_tracker[x-5][y-3]));
+								all_walls.push(new Wall(points_tracker[x-6][y-5], points_tracker[x-4][y-6]));
+
+								all_walls.push(new Wall(points_tracker[x-3][y-2], points_tracker[x-2][y]));
+								all_walls.push(new Wall(points_tracker[x-3][y-2], points_tracker[x-1][y-3]));
+								all_walls.push(new Wall(points_tracker[x-3][y-2], points_tracker[x-3][y-4]));
+								all_walls.push(new Wall(points_tracker[x-3][y-2], points_tracker[x-5][y-3]));
+								all_walls.push(new Wall(points_tracker[x-3][y-2], points_tracker[x-4][y]));
+
+								all_walls.push(new Wall(points_tracker[x-3][y-4], points_tracker[x-1][y-3]));
+								all_walls.push(new Wall(points_tracker[x-3][y-4], points_tracker[x-2][y-6]));
+								all_walls.push(new Wall(points_tracker[x-3][y-4], points_tracker[x-4][y-6]));
+								all_walls.push(new Wall(points_tracker[x-3][y-4], points_tracker[x-5][y-3]));
+
+								if (x>6) {
+									all_walls.push(new Wall(points_tracker[x-5][y-3], points_tracker[x-7][y-3]));
+								}
+							}
+						}
+					}
+				}
+
+				// Set offset for all points
+				for (var j=0 ; j<all_points.length ; j++) {
+					var p = all_points[j];
+					var old_x = p.x;
+					var old_y = p.y;
+					p.x = Math.floor(old_x/6)*every_2_offset + offsets[old_x % 6];
+					p.y = Math.floor(old_y/6)*every_2_offset + offsets[old_y % 6];
+				}
+
+				// Last, set the start and end points
+				this.start_point = points_tracker[0][1];
+				this.end_point = points_tracker[xsize*3][ysize*3-1];
+
+				// Reset xsize and ysize to reflect actual size of maze
+				this.xsize = points_tracker[xsize*3][ysize*3-1].x;
+				this.ysize = points_tracker[xsize*3-2][ysize*3].y;
+			}
+
+			// Cairo tiling is based on a series of pentagons in groups of
+			// four.  Each pentagon has 4 walls of equal length and a
+			// single shorter wall.  We can create a snub square tiling
+			// pattern first that consists of 5 squares and 8 triangles
+			// (although we technically need only 2 squares and 3
+			// triangles).  The centers of each square and triangle then
+			// become the vertices of the pentagons in a single repeated
+			// pattern.  The pattern is rotationally symmetric around the
+			// center of the center square, so we can compute only one
+			// single pentagon and rotate it through to get the rest of the
+			// coordinates.
+			//
+			// But the pattern can actually be computed in a simpler
+			// manner.  Each pentagon has two 90 degree angles.  The center
+			// square is rotated 15 degrees CW, and the opposite 90 degree
+			// angles are rotated 15 degrees CCW.  The angle where the two
+			// equilateral sides meet is then 120 degrees.  Thus, the other
+			// angles are also 120 degrees.
+			//
+			// Going back to the snub square method, we can easily see that
+			// the "long" walls are made of two segments - one is half the
+			// length of the square's walls (which are a single unit) and
+			// the other is the distance from the perpendicular in the
+			// middle of an equilateral triangle's side (also a single
+			// unit) to the center.  The "short" walls are then twice the
+			// distance from the center of the triangle.
+			//
+			// Working out the math, the length of the long wall is
+			// .5 + .5 x tan(30)
+			// and the length of the short wall is
+			// 2 x .5 x tan(30)    - which is just tan(30)
+			//
+			// So we can think of each group of 4 in a pattern where the
+			// center has 4 long lines connecting at 90 degree angles.  The
+			// other end of each line is a point which connects to a long
+			// line on the CW side at a 120 degree angle and to a short
+			// line on the CCW side at a 120 degree angle.  Continuing CW
+			// we have another long line, this time at a 90 degree angle,
+			// and then we're to the short line at a 120 degree angle
+			// (at which point we've completed the shape).  Now, we need to
+			// take that entire structure and rotate it 15 degrees CW.  We
+			// can tile a plane with this shape.
+			//
+			// So, we'll compute the as a center point and 3 "offsets"
+			// from there.
+
+			Maze.base_styles.cairo = function(xsize,ysize,all_points,all_walls) {
+				// Need to make sure xsize and ysize are even
+				this.xsize = (this.xsize & 1 ? this.xsize + 1 : this.xsize);
+				this.ysize = (this.ysize & 1 ? this.ysize + 1 : this.ysize);
+
+				// There are 3 x positions for every 2 cells
+				xsize = this.xsize * 1.5;
+				ysize = this.ysize;
+
+				var long_line_length = 0.5 + Math.tan(30.0*Math.PI/180.0) / 2.0;
+				var short_line_length = Math.tan(30.0*Math.PI/180.0);
+				// Offsets - assuming "center" is 0,0 - we compute three
+				// other points.
+				var p1 = new Point(
+					Math.sin(15.0*Math.PI/180.0) * long_line_length,
+					Math.cos(15.0*Math.PI/180.0) * long_line_length
+				);
+				// Same offsets - just x and y reversed
+				var p2 = new Point(
+					p1.x + p1.y,
+					p1.y + p1.x
+				);
+				// Same offset values as first time, but y is subtracted
+				var p3 = new Point(
+					p2.x + p1.x,
+					p2.y - p1.y
+				);
+				var center_offset = new Point(
+					p3.x, p3.x
+				);
+
+				// In order to fit in a structure with a (0,0) origin, we
+				// need to offset the entire thing such that the vertex on
+				// the CCW side of the short line is "0" - one for "x" and
+				// one for "y".  It's the same distance from the center,
+				// though - and it's the "x" offset of p3.  In the same way,
+				// the width and height of one group of 4 is p1.y + p3.x.
+				// Divided by 2, that number is the multiplier from the snub
+				// square layout - cos(15).
+
+				// Each square has to be moved toward the origin by twice this
+				// value for each square.  It's easy to work the math out.
+				// My method is a little ghetto, but I don't care.  It works
+				// and it's easy to understand.
+				var scale_offset = Math.cos(15.0*Math.PI/180.0);
+
+				// points_tracker[y][x] = point - this exists only as a tool to
+				// keep track of points for wall building.
+				var points_tracker = Array(ysize+1);
+
+				for (var y=0 ; y <= ysize ; y+=2) {
+
+					points_tracker[y] = Array(xsize+2);
+					if (y>1) {
+						points_tracker[y-1] = Array(xsize+2);
+					}
+
+					for (var x=0 ; x<= xsize ; x+=3) {
+
+						points_tracker[y][x] = new Point(x,y);
+						all_points.push(points_tracker[y][x]);
+
+						if (x>0) {
+							// Build 3 walls back along x
+							points_tracker[y][x-1] = new Point(x-1,y);
+							all_points.push(points_tracker[y][x-1]);
+							all_walls.push(new Wall(points_tracker[y][x], points_tracker[y][x-1]));
+
+							points_tracker[y][x-2] = new Point(x-2,y);
+							all_points.push(points_tracker[y][x-2]);
+							all_walls.push(new Wall(points_tracker[y][x-1], points_tracker[y][x-2]));
+
+							all_walls.push(new Wall(points_tracker[y][x-2], points_tracker[y][x-3]));
+						}
+
+						if (y>0) {
+							// Build 3 walls back again.
+							points_tracker[y-1][x+1] = new Point(x+1,y-1);
+							all_points.push(points_tracker[y-1][x+1]);
+							all_walls.push(new Wall(points_tracker[y][x], points_tracker[y-1][x+1]));
+
+							points_tracker[y-1][x] = new Point(x,y-1);
+							all_points.push(points_tracker[y-1][x]);
+							all_walls.push(new Wall(points_tracker[y-1][x+1], points_tracker[y-1][x]));
+
+							all_walls.push(new Wall(points_tracker[y-1][x], points_tracker[y-2][x]));
+
+							if (x>0) {
+								// Note that this is the "center"
+								points_tracker[y-1][x-1] = new Point(x-1,y-1);
+								all_points.push(points_tracker[y-1][x-1]);
+
+								all_walls.push(new Wall(points_tracker[y-1][x-1], points_tracker[y][x-1]));
+								all_walls.push(new Wall(points_tracker[y-1][x-1], points_tracker[y-1][x]));
+								all_walls.push(new Wall(points_tracker[y-1][x-1], points_tracker[y-1][x-2]));
+								all_walls.push(new Wall(points_tracker[y-1][x-1], points_tracker[y-2][x-2]));
+							}
+						}
+					}
+				}
+
+				// Set cell offsets
+				for (var x=2 ; x < xsize ; x+=3) {
+					for (var y=1 ; y < ysize ; y+=2) {
+						// The cell at x,y is a "center" cell.  I'll make it "1,1" for purposes of this.
+						center = points_tracker[y][x];
+						center.x = ((center.x-2)/3*2+1) * scale_offset;
+						center.y = center.y * scale_offset;
+
+						var center_x = center.x;
+						var center_y = center.y;
+
+						// 4 points connected to center
+						points_tracker[y+1][x].x = center_x + p1.x;
+						points_tracker[y+1][x].y = center_y + p1.y;
+
+						points_tracker[y][x+1].x = center_x + p1.y;
+						points_tracker[y][x+1].y = center_y - p1.x;
+
+						if (y==1) {
+							points_tracker[y-1][x-1].x = center_x - p1.x;
+							points_tracker[y-1][x-1].y = center_y - p1.y;
+						}
+
+						if (x==2) {
+							points_tracker[y][x-1].x = center_x - p1.y;
+							points_tracker[y][x-1].y = center_y + p1.x;
+						}
+
+						// Next 4 points CW
+						points_tracker[y+1][x+1].x = center_x + p2.x;
+						points_tracker[y+1][x+1].y = center_y + p2.y;
+
+						if (y==1) {
+							points_tracker[y-1][x-2].x = center_x - p2.x;
+							points_tracker[y-1][x-2].y = center_y - p2.y;
+
+							points_tracker[y-1][x+1].x = center_x + p2.y;
+							points_tracker[y-1][x+1].y = center_y - p2.x;
+						}
+
+						if (x==2) {
+							points_tracker[y+1][x-2].x = center_x - p2.y;
+							points_tracker[y+1][x-2].y = center_y + p2.x;
+						}
+
+						// Next 4 points CW
+						points_tracker[y][x+2].x = center_x + p3.x;
+						points_tracker[y][x+2].y = center_y + p3.y;
+
+						if (x==2) {
+							points_tracker[y][x-2].x = center_x - p3.x;
+							points_tracker[y][x-2].y = center_y - p3.y;
+						}
+
+						points_tracker[y+1][x-1].x = center_x - p3.y;
+						points_tracker[y+1][x-1].y = center_y + p3.x;
+
+						if (y==1) {
+							points_tracker[y-1][x].x = center_x + p3.y;
+							points_tracker[y-1][x].y = center_y - p3.x;
+						}
+					}
+				}
+
+				for (x=0 ; x<=xsize ; x++) {
+					for (y=0 ; y<=ysize ; y++) {
+						if (points_tracker[y] && points_tracker[y][x]) {
+							if (points_tracker[y][x].x == x || points_tracker[y][x].y == y) {
+								console.log("Unmoved point: " + x + "," + y + " is at " + points_tracker[y][x].x + "," + points_tracker[y][x].y);
+							}
+						}
+					}
+				}
+
+				// Last, set the start and end points
+				this.start_point = points_tracker[0][0];
+				this.end_point = points_tracker[ysize][xsize];
+
+				// Reset xsize and ysize to reflect actual size of maze
+				this.xsize = points_tracker[ysize-1][xsize].x;
+				this.ysize = points_tracker[ysize][xsize].y;
+			}
+
+			// Round maze.
+			// So, xsize becomes a ring count and ysize becomes a density
+			// measurement.  The first two rings are the center and are one
+			// single cell.  The density tells how many cells will be
+			// around the first complete ring (the third ring).  That also
+			// sets the minimum cell size.
+			//
+			// As the maze adds rings, the cells will become larger.  When
+			// the cells are twice or more the size of the original cells
+			// at ring 3 they will split.
+			//
+			// The cells on each ring will be staggered from the next.
+			Maze.base_styles.round = function(ring_count,density,all_points,all_walls) {
+				// points_tracker[ring][i] = point - this exists only as a tool to
+				// keep track of points for wall building.
+				var points_tracker = Array(ring_count+1);
+
+				this.xsize = ring_count * 2;
+				this.ysize = ring_count * 2;
+
+				var inner_radius = 1;
+
+				var radians = Math.PI * 2.0;
+
+				// Determine when to split the cells
+				var smallest_outer_length = 2.0 * ((inner_radius + 1) * radians / density);
+
+				for (var ring = inner_radius ; ring <= ring_count ; ring++) {
+					points_tracker[ring] = Array(density);
+					var this_outer_length = 2.0 * (ring * radians / density);
+					var splitting = (this_outer_length > smallest_outer_length * 2.0);
+					if (splitting) {
+						density *= 2;
+					}
+					for (var i=0 ; i < density ; i++) {
+						var x,y,theta;
+						theta = i * radians / density;
+						x = ring * Math.cos(theta) + ring_count;
+						y = ring * Math.sin(theta) + ring_count;
+						points_tracker[ring][i] = new Point(x,y);
+						all_points.push(points_tracker[ring][i]);
+						// Build ring
+						if (i>0) {
+							all_walls.push(new Wall(points_tracker[ring][i-1], points_tracker[ring][i]));
+						}
+						// Build radial walls
+						if (ring>inner_radius) {
+							// This will stagger the walls.
+							if (splitting) {
+								if ((i&1) == 0 && ((i/2)&1) == (ring&1)) {
+									all_walls.push(new Wall(points_tracker[ring-1][i/2],points_tracker[ring][i]));
+								}
+							} else {
+								if ((i&1) == (ring&1)) {
+									all_walls.push(new Wall(points_tracker[ring-1][i],points_tracker[ring][i]));
+								}
+							}
+						}
+					}
+					// complete the ring
+					all_walls.push(new Wall(points_tracker[ring][density-1], points_tracker[ring][0]));
+				}
+
+				// Last, set the start and end points
+				this.start_point = points_tracker[ring_count][0];
+				this.end_point = points_tracker[ring_count][Math.round(density / 2)];
+			}
+
+			function penrose_maze(style, iterations, all_points, all_walls, maze) {
+
+				var golden_ratio = (1 + Math.sqrt(5)) / 2.0;
+
+				// Triangle with three points.  Note that no line is
+				// drawn between points b and c, so we'll always end up
+				// with b & c lining up with b & c from another such
+				// triangle to make a rhombus.
+				// The "color" is either 0 or 1.  Color of 0 indicates
+				// that the angle at point a (between lines a-b and a-c)
+				// is 36 degrees.  For color 1 it is 108 degrees.
+				function Triangle(color, a, b, c) {
+					this.color = color;
+					this.a = a;
+					this.b = b;
+					this.c = c;
+				}
+
+				Triangle.prototype = {
+					// subdivide will return an array of triangles.  For
+					// color 0 it will return 2 triangles; for color 1 it
+					// will return 3 triangles.
+					subdivide: function() {
+						if (this.color == 0) {
+							var p = this.a.plus(this.b.minus(this.a).divided_by(golden_ratio));
+							return [new Triangle(0, this.c, p, this.b),
+										new Triangle(1, p, this.c, this.a)];
+						} else if (this.color == 1) {
+							var q = this.b.plus(this.a.minus(this.b).divided_by(golden_ratio));
+							var r = this.b.plus(this.c.minus(this.b).divided_by(golden_ratio));
+							return [new Triangle(1, r, this.c, this.a),
+										new Triangle(1, q, r, this.b),
+										new Triangle(0, r, q, this.a)];
+						}
+					},
+
+					// Remove all wall references from points
+					remove_walls: function() {
+						this.a.remove_walls();
+						this.b.remove_walls();
+						this.c.remove_walls();
+					}
+				};
+
+				// Turn an array of Triangles into an array of Cells with
+				// walls.
+				function triangles_to_points_and_walls(triangles, all_points, all_walls) {
+
+					// Simple way to get unique list of points - this first
+					// iteration ensures that all points that are on top of each
+					// other are mapped to a single point.
+					var points_lookup = {};
+					for (var i=0 ; i<triangles.length ; i++) {
+						var triangle = triangles[i];
+						triangle.remove_walls();
+						if (points_lookup[triangle.a.toString()]) {
+							if (points_lookup[triangle.a.toString()] != triangle.a) {
+								triangle.a = points_lookup[triangle.a.toString()];
+							}
+						} else {
+							points_lookup[triangle.a.toString()] = triangle.a;
+						}
+						if (points_lookup[triangle.b.toString()]) {
+							if (points_lookup[triangle.b.toString()] != triangle.b) {
+								triangle.b = points_lookup[triangle.b.toString()];
+							}
+						} else {
+							points_lookup[triangle.b.toString()] = triangle.b;
+						}
+						if (points_lookup[triangle.c.toString()]) {
+							if (points_lookup[triangle.c.toString()] != triangle.c) {
+								triangle.c = points_lookup[triangle.c.toString()];
+							}
+						} else {
+							points_lookup[triangle.c.toString()] = triangle.c;
+						}
+					}
+
+					// Now, with all points corrected make the walls
+					for (var i=0 ; i<triangles.length ; i++) {
+						var triangle = triangles[i];
+						// Each triangle has 3 points and two walls - ab and ac.
+						var wall = new_unique_wall(triangle.a,triangle.b);
+						if (wall) all_walls.push(wall);
+						wall = new_unique_wall(triangle.a,triangle.c);
+						if (wall) all_walls.push(wall);
+						//wall = new_unique_wall(triangle.b,triangle.c);
+						//if (wall) all_walls.push(wall);
+					}
+
+					// Get all points
+					for (var pointstr in points_lookup) {
+						if (points_lookup.hasOwnProperty(pointstr)) {
+							var point = points_lookup[pointstr];
+							all_points.push(point);
+						}
+					}
+
+				}
+
+				// Only create a wall if another such wall doesn't exist
+				function new_unique_wall(p1,p2) {
+					var found=false;
+					for (var i=0 ; i<p1.walls.length ; i++) {
+						if (p1.walls[i].other_end(p1) == p2) {
+							found = true;
+							break;
+						}
+					}
+					if (found) {
+						return false;
+					} else {
+						return new Wall(p1,p2);
+					}
+				}
+
+				// Takes an array of triangles and returns a new array
+				// of triangles representing one iteration of subdivision.
+				function penrose_iteration(triangles, iterations) {
+					var start = triangles, ret = [];
+					if (!iterations || iterations<1) iterations=1;
+					for (var j=0 ; j<iterations ; j++) {
+						ret = [];
+						for (var i=0 ; i<start.length ; i++) {
+							ret = ret.concat(start[i].subdivide());
+						}
+						start = ret;
+					}
+					return ret;
+				}
+
+				// Makes an initial pattern that will be iterated on
+				function make_penrose_pattern(type) {
+
+					var ret = [];
+
+					if (type == 'sun') {
+						var a = new Point(0,0);
+
+						// This is a sun pattern, doing this in semi-polar coordinates
+						var points = new Array(10);
+						for (var i=0 ; i<10 ; i+=2) {
+							points[i] = new Point(Math.cos(2.0*i*Math.PI/10.0), Math.sin(2.0*i*Math.PI/10.0));
+							points[i+1] = new Point(Math.cos(2.0*(i+1)*Math.PI/10.0), Math.sin(2.0*(i+1)*Math.PI/10.0));
+						}
+
+						for (var i=0 ; i<10 ; i+=2) {
+							// These two triangles share point b
+							var b = points[i+1];
+							var c = points[i];
+							ret.push(new Triangle(0, a, b, c));
+							var c = points[(i+2)%10];
+							ret.push(new Triangle(0, a, b, c));
+						}
+					} else {
+						// This is a star pattern
+						var short_line = 0.5 / Math.cos(36.0 * Math.PI / 180.0);
+						var b = new Point(0,0);
+
+						var points = new Array(10);
+						for (var i=0 ; i<10 ; i+=2) {
+							points[i] = new Point(Math.cos(2.0*(i-0.5)*Math.PI/10.0), Math.sin(2.0*(i-0.5)*Math.PI/10.0));
+							points[i+1] = new Point(short_line * Math.cos(2.0*(i+0.5)*Math.PI/10.0), short_line * Math.sin(2.0*(i+0.5)*Math.PI/10.0));
+						}
+
+						for (var i=0 ; i<10 ; i+=2) {
+							// These two triangles share point b
+							var a = points[i+1];
+							var c = points[i];
+							ret.push(new Triangle(1, a, b, c));
+							var c = points[(i+2)%10];
+							ret.push(new Triangle(1, a, b, c));
+						}
+					}
+
+					return ret;
+				}
+
+				var triangles = make_penrose_pattern(style);
+				triangles = penrose_iteration(triangles, iterations);
+				triangles_to_points_and_walls(triangles, all_points, all_walls);
+				// Make start and end - set to greatest x and least x, but only
+				// points that have more than one wall attached.
+				points_with_multiple_walls = all_points.filter(p => p.walls.length > 1);
+				points_with_multiple_walls.sort((a,b) => a.x-b.x)
+
+				maze.start_point = points_with_multiple_walls[0];
+				maze.end_point = points_with_multiple_walls[points_with_multiple_walls.length-1];
+
+				// scale and translate
+				for (var x=0 ; x<all_points.length ; x++) {
+					var point = all_points[x];
+					point.x = point.x * 50.0 + 50.0;
+					point.y = point.y * 50.0 + 50.0;
+				}
+
+				// set xsize and ysize
+				maze.xsize=100;
+				maze.ysize=100;
+			}
+
+			Maze.base_styles.penrose_sun = function(iterations,ignored,all_points,all_walls) {
+				penrose_maze('sun', iterations, all_points, all_walls, this);
+			}
+
+			Maze.base_styles.penrose_star = function(iterations,ignored,all_points,all_walls) {
+				penrose_maze('star', iterations, all_points, all_walls, this);
+			}
+
+			Maze.base_styles_info = {
+				'square': {
+					'min_xsize': 2,
+					'min_ysize': 2,
+					'x_multiplier': 1,
+					'y_multiplier': 1,
+					'max_face_size': 4,
+					'algo': Maze.base_styles.square
+				},
+				'triangle': {
+					'min_xsize': 2,
+					'min_ysize': 2,
+					'x_multiplier': 2,
+					'y_multiplier': 1,
+					'max_face_size': 3,
+					'algo': Maze.base_styles.triangle
+				},
+				'hexagonal': {
+					'min_xsize': 4,
+					'min_ysize': 4,
+					'x_multiplier': 1,
+					'y_multiplier': 1,
+					'max_face_size': 6,
+					'algo': Maze.base_styles.hexagonal
+				},
+				'diamond': {
+					'min_xsize': 4,
+					'min_ysize': 4,
+					'x_multiplier': 2,
+					'y_multiplier': 2,
+					'max_face_size': 4,
+					'algo': Maze.base_styles.diamond
+				},
+				'squaretriangles': {
+					'min_xsize': 4,
+					'min_ysize': 4,
+					'x_multiplier': 2,
+					'y_multiplier': 2,
+					'max_face_size': 4,
+					'algo': Maze.base_styles.squaretriangles
+				},
+				'snubsquare': {
+					'min_xsize': 3,
+					'min_ysize': 3,
+					'x_multiplier': 1,
+					'y_multiplier': 1,
+					'max_face_size': 4,
+					'algo': Maze.base_styles.snubsquare
+				},
+				'snubsquare2': {
+					'min_xsize': 2,
+					'min_ysize': 2,
+					'x_multiplier': 1,
+					'y_multiplier': 1,
+					'max_face_size': 4,
+					'algo': Maze.base_styles.snubsquare2
+				},
+				'cairo': {
+					'min_xsize': 2,
+					'min_ysize': 2,
+					'x_multiplier': 1,
+					'y_multiplier': 1,
+					'max_face_size': 5,
+					'algo': Maze.base_styles.cairo
+				},
+				'round': {
+					'min_xsize': 2,
+					'min_ysize': 2,
+					'x_multiplier': 1,
+					'y_multiplier': 1,
+					'max_face_size': 20,
+					'algo': Maze.base_styles.round
+				},
+				'penrose-sun': {
+					'min_xsize': 2,
+					'min_ysize': 2,
+					'x_multiplier': 1,
+					'y_multiplier': 1,
+					'max_face_size': 4,
+					'algo': Maze.base_styles.penrose_sun
+				},
+				'penrose-star': {
+					'min_xsize': 2,
+					'min_ysize': 2,
+					'x_multiplier': 1,
+					'y_multiplier': 1,
+					'max_face_size': 4,
+					'algo': Maze.base_styles.penrose_star
+				}
+			};
+
+			Maze.maze_styles_info = {
+				'recursive': {
+					'name': 'recursive',
+					'algo': Maze.maze_styles.recursive
+				},
+				'prim': {
+					'name': 'Prim\'s Algorithm',
+					'algo': Maze.maze_styles.prim
+				},
+				'bacterial': {
+					'name': 'Bacterial',
+					'algo': Maze.maze_styles.bacterial
+				},
+				'unicursal': {
+					'name': 'unicursal',
+					'algo': Maze.maze_styles.unicursal
+				},
+				'drunk_walk': {
+					'name': 'drunk_walk',
+					'algo': Maze.maze_styles.drunk_walk
+				}
+			};
+
+			// To ease the face-finding algorithm, we can sort the walls at
+			// each point in order of angle.
+
+
+
+
+
+			//////////////////////////////////////////////////////////////
+			//                                                          //
+			//       Everything from here down pertains to display      //
+			//                                                          //
+			//////////////////////////////////////////////////////////////
+
+			// Clear an existing svg element
+			const destroy_svg_element = (div_id) => {
+				const container_div = document.getElementById(div_id);
+				const svgs = [...container_div.getElementsByTagName('svg')];
+				svgs.forEach(svg => container_div.removeChild(svg));
+			};
+
+			// Creates an svg element inside a container div
+			const create_svg_element = (div_id) => {
+				const container_div = document.getElementById(div_id);
+				const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+				svg.setAttribute("version", "1.2");
+				svg.setAttribute("baseProfile", "tiny");
+				svg.setAttribute("width", "100%");
+				svg.setAttribute("height", "100%");
+				//svg.setAttribute("viewBox", "-1.02 -1.02 2.04 2.04");
+				const style = document.createElementNS("http://www.w3.org/2000/svg", "style");
+				svg.appendChild(style);
+				container_div.appendChild(svg);
+				return svg;
+			};
+
+			// Get the svg
+			const find_svg = (div_id) => {
+				const container_div = document.getElementById(div_id);
+				return container_div.getElementsByTagName('svg')[0];
+			};
+
+			// Find a reference to the svg's stylesheet
+			const svg_find_stylesheet = svg => svg.getElementsByTagName('style')[0];
+
+			// Get the svg's width.  The issue here is that on Firefox the
+			// svg's offsetWidth is undefined, so I need to instead get the
+			// parent's offsetWidth.
+			const svg_width = svg => svg.offsetWidth || svg.parentNode.offsetWidth;
+
+			// Get the height of the svg.
+			const svg_height = svg => svg.offsetHeight || svg.parentNode.offsetHeight;
+
+			// Given the number of cells and svg, compute a width for
+			// a single cell.
+			const xmult_for = (xsize, svg) => svg_width(svg) / (xsize + 2);
+
+			// Given the number of cells and svg, compute a height for
+			// a single cell.
+			const ymult_for = (ysize, svg) => svg_height(svg) / (ysize + 2);
+
+			// Draw the background for the maze
+			function draw_gradient_bg(end_depth, max_depth, svg) {
+				var defs = document.createElementNS("http://www.w3.org/2000/svg", "defs");
+				defs.setAttribute('id', 'svgdefs');
+				svg.appendChild(defs);
+
+				var lg = document.createElementNS("http://www.w3.org/2000/svg", "linearGradient");
+				lg.setAttribute('id', 'svgbg');
+				lg.setAttribute('x1', '0%');
+				lg.setAttribute('x2', '100%');
+				lg.setAttribute('y1', '0%');
+				lg.setAttribute('y2', '100%');
+				defs.appendChild(lg);
+
+				var stop1 = document.createElementNS("http://www.w3.org/2000/svg", "stop");
+				stop1.setAttribute('id', 'stop1');
+				stop1.setAttribute('offset', '0%');
+				stop1.setAttribute('stop-color', 'rgb(0,0,255)');
+				lg.appendChild(stop1);
+
+				var stop2 = document.createElementNS("http://www.w3.org/2000/svg", "stop");
+				stop2.setAttribute('id', 'stop2');
+				stop2.setAttribute('offset', '100%');
+				stop2.setAttribute('stop-color', 'rgb(0,0,' + (255-Math.floor((end_depth/max_depth)*255)) + ')');
+				lg.appendChild(stop2);
+
+				var r = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+				r.setAttribute("x", 0);
+				r.setAttribute("y", 0);
+				r.setAttribute("width", svg_width(svg));
+				r.setAttribute("height", svg_height(svg));
+				r.setAttribute("fill", 'url(#svgbg)');
+				r.setAttribute("id", "bg");
+				svg.appendChild(r);
+			}
+
+			// Draws the cells shaded according to depth, with
+			// light blue being "shallow" and black being "deep"
+			function draw_cell_depths(cells, xsize, ysize, max_depth, svg) {
+				var xmult = xmult_for(xsize, svg);
+				var ymult = ymult_for(ysize, svg);
+				for (var x=0 ; x < cells.length ; x++) {
+					var cell = cells[x];
+					var points = cell.vertices();
+					var points_list = [];
+					for (var i=0 ; i < points.length ; i++) {
+						points_list.push("" + Math.floor(points[i].x * xmult + xmult) + "," + Math.floor(points[i].y * ymult + ymult));
+					}
+					var eight_bit_depth = 255-Math.floor((cell.depth/max_depth)*255)
+					var p = document.createElementNS("http://www.w3.org/2000/svg", "polygon");
+					p.setAttribute("points", points_list.join(" "));
+					p.setAttribute("class", "depth-map depth-" + eight_bit_depth);
+					svg.appendChild(p);
+				}
+			}
+
+			// Draws a set of walls on an svg
+			const draw_walls = (walls, xsize, ysize, svg) => {
+				const xmult = xmult_for(xsize, svg);
+				const ymult = ymult_for(ysize, svg);
+				walls.forEach(wall => {
+					const l = document.createElementNS("http://www.w3.org/2000/svg", "line");
+					l.setAttribute("x1", wall.points[0].x * xmult + xmult);
+					l.setAttribute("y1", wall.points[0].y * ymult + ymult);
+					l.setAttribute("x2", wall.points[1].x * xmult + xmult);
+					l.setAttribute("y2", wall.points[1].y * ymult + ymult);
+					const set_class = `set-${wall.set}`;
+					l.setAttribute("class", `${wall.is_open() ? "open" : "closed"} wall ${set_class}`);
+					svg.appendChild(l);
+				});
+			};
+
+			// Just draw a "point"
+			const draw_point = (x, y, color, xsize, ysize, svg) => {
+				const xmult = xmult_for(xsize, svg);
+				const ymult = ymult_for(ysize, svg);
+				const c = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+				c.setAttribute("cx", x * xmult + xmult);
+				c.setAttribute("cy", y * ymult + ymult);
+				c.setAttribute("r", 2);
+				c.setAttribute("stroke", color);
+				c.setAttribute("stroke-width", "1");
+				c.setAttribute("class", "point");
+				svg.appendChild(c);
+			};
+
+			// This code is useful for debugging the face-finding
+			// algorithm.  It puts a red dot in the middle of every
+			// face.
+			function show_cell_centers(cells, xsize, ysize, svg) {
+				var xmult = xmult_for(xsize, svg);
+				var ymult = ymult_for(ysize, svg);
+				for (var x=0 ; x< cells.length ; x++) {
+					var cell = cells[x];
+					var center = cell.center();
+					var c = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+					c.setAttribute("cx", center.x * xmult + xmult);
+					c.setAttribute("cy", center.y * ymult + ymult);
+					c.setAttribute("r", 2);
+					c.classList.add('cell-center');
+					svg.appendChild(c);
+				}
+			}
+
+			function show_edges(walls, xsize, ysize, svg) {
+				var xmult = xmult_for(xsize, svg);
+				var ymult = ymult_for(ysize, svg);
+				for (var x=0 ; x < walls.length ; x++) {
+					var wall = walls[x];
+					// The ends will be the center of each cell
+					if (wall.cells[0] && wall.cells[1]) {
+						var center1 = wall.cells[0].center();
+						var center2 = wall.cells[1].center();
+						var l = document.createElementNS("http://www.w3.org/2000/svg", "line");
+						l.setAttribute("x1", center1.x * xmult + xmult);
+						l.setAttribute("y1", center1.y * ymult + ymult);
+						l.setAttribute("x2", center2.x * xmult + xmult);
+						l.setAttribute("y2", center2.y * ymult + ymult);
+						l.classList.add('edge');
+						l.classList.add(wall.is_open() ? 'open' : 'closed');
+						svg.appendChild(l);
+					}
+				}
+			}
+
+			function draw_maze_graph(cells, walls, xsize, ysize, svg) {
+				show_edges(walls, xsize, ysize, svg);
+				show_cell_centers(cells, xsize, ysize, svg);
+			}
+
+			// This code is useful for debugging - it shows a red dot over
+			// the start and end points.
+			function show_start_and_end_points(maze, xsize, ysize, svg) {
+				var xmult = xmult_for(xsize, svg);
+				var ymult = ymult_for(ysize, svg);
+				var c = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+				c.setAttribute("cx", maze.end_point.x * xmult + xmult);
+				c.setAttribute("cy", maze.end_point.y * ymult + ymult);
+				c.setAttribute("r", 2);
+				c.setAttribute("stroke", "#ff0008");
+				c.setAttribute("stroke-width", "1");
+				c.setAttribute("class", "end-point");
+				svg.appendChild(c);
+				var c = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+				c.setAttribute("cx", maze.start_point.x * xmult + xmult);
+				c.setAttribute("cy", maze.start_point.y * ymult + ymult);
+				c.setAttribute("r", 2);
+				c.setAttribute("stroke", "#ff0008");
+				c.setAttribute("stroke-width", "1");
+				c.setAttribute("class", "start-point");
+				svg.appendChild(c);
+			}
+
+			// Draw the solution to the maze, starting at the end wall and
+			// tracing back to the starting wall.
+			const show_maze_solution = (maze, xsize, ysize, svg) => {
+				const xmult = xmult_for(xsize, svg);
+				const ymult = ymult_for(ysize, svg);
+
+				const points = [];
+
+				// First, draw from the center of the end wall to the center
+				// of the end cell.
+				const end_wall_center = maze.end_wall.center();
+				const end_cell = maze.end_cell();
+
+				points.push(end_wall_center);
+
+				const start_wall_center = maze.start_wall.center();
+				const start_cell = maze.start_cell();
+
+				let current_cell = end_cell;
+
+				do {
+					points.push(current_cell.center());
+					points.push(current_cell.entry_wall.center());
+					current_cell = current_cell.entry_wall.neighbor(current_cell);
+				} while (current_cell !== start_cell);
+
+				points.push(start_cell.center());
+				points.push(start_wall_center);
+
+				const points_xy = points.map(point => 
+					`${point.x * xmult + xmult},${point.y * ymult + ymult}`
+				);
+
+				const points_str = points_xy.join(' ');
+
+				const pl = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
+				pl.setAttribute("points", points_str);
+				pl.setAttribute("id", "solution");
+				svg.appendChild(pl);
+			};
+
+			// Selectors for various maze parts:
+			//
+			// #bg - The background gradiant
+			// .depth-map - The individual faces in the depth map
+			// .wall - All wall segments
+			// .open - Open (invisible) wall segments
+			// .closed - Closed (visible) wall segments
+			// .set-0, .set-1 - Set that wall is part of
+			// #solution - The path that shows the maze solution
+			// .cell-center - Dots that mark the center of each cell
+			// #end-point, #start-point - Dots that mark the official start
+			//         and end points
+			// 
+			// Leaving these as globals
+			const args = get_args();
+
+			let xsize = parseInt(args['xsize']) || 10;
+			let ysize = parseInt(args['ysize']) || 10;
+			let maze_style = args['style'] || 'square';
+			let maze_algorithm = args['algo'] || 'recursive';
+			let show_solution = args['solution'] || false;
+			let plain = args['plain'] || false;
+			let show_depth = args['depth'] || false;
+			let set_0_state = 0;
+
+			let maze_style_selector, maze_algorithm_selector, x_size_input;
+			let y_size_input, show_solution_input, plain_input, show_depth_input;
+
+			// Actually makes the maze
+			const make_a_maze = () => {
+				const maze = new Maze(xsize, ysize, maze_style, maze_algorithm);
+
+				// With the maze created, we'll display it
+				destroy_svg_element("svg-container");
+				const svg = create_svg_element("svg-container");
+				draw_gradient_bg(maze.end_depth, maze.max_depth, svg);
+				draw_cell_depths(maze.cells, maze.xsize, maze.ysize, maze.max_depth, svg);
+				draw_walls(maze.walls, maze.xsize, maze.ysize, svg);
+				draw_maze_graph(maze.cells, maze.walls, maze.xsize, maze.ysize, svg);
+				show_maze_solution(maze, maze.xsize, maze.ysize, svg);
+				//show_start_and_end_points(maze, maze.xsize, maze.ysize, svg);
+				set_svg_classes();
+			};
+
+			const set_up_form = () => {
+				// find inputs
+				maze_style_selector = document.getElementById('maze-style-selector');
+				maze_algorithm_selector = document.getElementById('maze-algorithm-selector');
+				x_size_input = document.getElementById('x-size-input');
+				y_size_input = document.getElementById('y-size-input');
+				show_solution_input = document.getElementById('show-solution-input');
+				plain_input = document.getElementById('plain-input');
+				show_depth_input = document.getElementById('show-depth-input');
+
+				for (const key in Maze.base_styles_info) {
+					const opt = document.createElement('option');
+					opt.setAttribute('value', key);
+					opt.appendChild(document.createTextNode(key));
+					maze_style_selector.appendChild(opt);
+				}
+
+				for (const key in Maze.maze_styles_info) {
+					const opt = document.createElement('option');
+					opt.setAttribute('value', key);
+					opt.appendChild(document.createTextNode(Maze.maze_styles_info[key].name));
+					maze_algorithm_selector.appendChild(opt);
+				}
+
+				// Now set the defaults
+				x_size_input.value = xsize;
+				y_size_input.value = ysize;
+				maze_style_selector.value = maze_style;
+				maze_algorithm_selector.value = maze_algorithm;
+				show_solution_input.checked = show_solution;
+				plain_input.checked = plain;
+				show_depth_input.checked = show_depth;
+
+				// Add event listeners
+				document.getElementById('go-button').addEventListener('click', new_maze);
+				document.getElementById('set-0-button').addEventListener('click', toggle_set_0);
+				show_solution_input.addEventListener('change', toggle_solution);
+				plain_input.addEventListener('change', toggle_plain);
+				show_depth_input.addEventListener('change', toggle_depth);
+			};
+
+			const new_maze = () => {
+				xsize = parseInt(x_size_input.value);
+				ysize = parseInt(y_size_input.value);
+				maze_style = maze_style_selector.value;
+				maze_algorithm = maze_algorithm_selector.value;
+				show_solution = show_solution_input.checked;
+				plain = plain_input.checked;
+				show_depth = show_depth_input.checked;
+
+				make_a_maze();
+			};
+
+			const set_svg_classes = () => {
+				const svg = document.querySelector('div#svg-container svg');
+				if (show_solution) {
+					svg.classList.add('show-solution');
+				} else {
+					svg.classList.remove('show-solution');
+				}
+				if (plain) {
+					svg.classList.add('plain');
+					show_depth_input.disabled = true;
+					if (show_depth) {
+						show_depth_input.checked = false;
+						show_depth = false;
+					}
+				} else {
+					svg.classList.remove('plain');
+					show_depth_input.disabled = false;
+				}
+				if (show_depth) {
+					svg.classList.remove('no-depth');
+				} else {
+					svg.classList.add('no-depth');
+				}
+			};
+
+			const toggle_solution = () => {
+				show_solution = show_solution_input.checked;
+				set_svg_classes();
+			};
+
+			const toggle_plain = () => {
+				plain = plain_input.checked;
+				set_svg_classes();
+			};
+
+			const toggle_depth = () => {
+				show_depth = show_depth_input.checked;
+				set_svg_classes();
+			};
+
+			const toggle_set_0 = () => {
+				// set_0_state is one of:
+				// 0 - normal, walls are red
+				// 1 - set 0 is green, set 1 is red
+				// 2 - set 0 is red, set 1 is green
+				// 3 - set 0 is invisible
+				// 4 - set 1 is invisible
+				// 5 - all walls visible, including open
+				// 6 - maze as a graph
+
+				set_0_state = (set_0_state + 1) % 7;
+
+				const svg = document.querySelector('div#svg-container svg');
+
+				for (let k = 0; k <= 6; k++) {
+					svg.classList.toggle(`show-sets-${k}`, set_0_state === k);
+				}
+			};
+
+			add_body_onload(set_up_form);
+			add_body_onload(make_a_maze);
+
+		</script>
+	</head>
+
+	<body>
+
+		<div id="wrap">
+
+			<div id="form">
+				<h1>JavaScript Maze</h1>
+				<select id="maze-style-selector"></select>
+				<select id="maze-algorithm-selector"></select>
+				<input type="number" id="x-size-input" size="4" maxlength="4" step="1" style="width: 5em;" />
+				<input type="number" id="y-size-input" size="4" maxlength="4" step="1" style="width: 5em;" />
+				<input type="button" value="Go" id="go-button" />
+				<input type="button" value="Wall Sets" id="set-0-button" />
+				<input type="checkbox" id="show-solution-input" value="1" />
+				<label for="show-solution-input">Solution</label>
+				<input type="checkbox" id="plain-input" value="1" />
+				<label for="plain-input">Plain</label>
+				<input type="checkbox" id="show-depth-input" value="1" />
+				<label for="show-depth-input">Depth</label>
+			</div>
+
+			<div id="svg-container"></div>
+
+			<script>
+				</script>
+
+		</div>
+	</body>
+
+</html>
