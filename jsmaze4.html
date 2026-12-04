@@ -513,6 +513,9 @@
 					// rendering.
 					this.find_max_depth();
 					this.end_depth = this.end_cell().depth;
+					if (this.end_depth === undefined) {
+						throw new Error("The maze came out disconnected - the end can't be reached from the start.  Try a different size.");
+					}
 					// Split the walls into two sets
 					this.set_wall_sets();
 				}
