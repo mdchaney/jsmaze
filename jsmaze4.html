@@ -141,7 +141,7 @@
 			// after "svg polygon.depth-map" we can add some lines for depth
 			var style_sheet = document.getElementById('maze-style').sheet;
 			var svg_polygon_line_number = Array.from(style_sheet.cssRules).findIndex(line => line.selectorText == 'svg polygon.depth-map')
-			if (svg_polygon_line_number !== null) {
+			if (svg_polygon_line_number >= 0) {
 				//svg polygon.depth-map.depth-0 { fill: #000000; stroke: #000000; }
 				for (var i=0; i<256; i++) {
 					var color = i.toString(16);
@@ -479,26 +479,22 @@
 					return points;
 				},
 
-				// Return a list of neighboring cells
+				// Return a list of neighboring cells.  Two cells may share
+				// more than one wall (the round maze does this), but each
+				// neighbor is listed only once.
 				neighbors: function() {
 					var ret = new Array;
 					for (var i=0 ; i < this.walls.length ; i++) {
 						var this_wall = this.walls[i];
 						var this_neighbor = this_wall.neighbor(this);
-						if (this_neighbor) { ret.push(this_neighbor); }
+						if (this_neighbor && ret.indexOf(this_neighbor) < 0) { ret.push(this_neighbor); }
 					}
 					return ret;
 				},
 
 				// Return a list of neighboring cells that haven't been visited
 				unvisited_neighbors: function() {
-					var ret = new Array;
-					for (var i=0 ; i < this.walls.length ; i++) {
-						var this_wall = this.walls[i];
-						var this_neighbor = this_wall.neighbor(this);
-						if (this_neighbor && !this_neighbor.visited()) { ret.push(this_neighbor); }
-					}
-					return ret;
+					return this.neighbors().filter(function(neighbor) { return !neighbor.visited(); });
 				},
 
 				visited: function() {
@@ -538,11 +534,11 @@
 					throw new Error("Unknown maze style: " + maze_style);
 				}
 
-				if (xsize < this.maze_style.min_xsize) {
-					throw new Error("Minimum xsize is " + this.maze_style.min_xsize);
+				if (!(xsize >= this.base_style.min_xsize)) {
+					throw new Error("Minimum xsize is " + this.base_style.min_xsize);
 				}
-				if (ysize < this.maze_style.min_ysize) {
-					throw new Error("Minimum ysize is " + this.maze_style.min_ysize);
+				if (!(ysize >= this.base_style.min_ysize)) {
+					throw new Error("Minimum ysize is " + this.base_style.min_ysize);
 				}
 
 				this.xsize = xsize * this.base_style.x_multiplier;
@@ -596,7 +592,7 @@
 						var neighbor = cell.walls[wall_num].neighbor(cell);
 						if (neighbor && !neighbor.visited()) {
 							cell.walls[wall_num].open();
-							arguments.callee(neighbor,cell.walls[wall_num],depth+1);
+							recursive_maze(neighbor,cell.walls[wall_num],depth+1);
 						}
 					}
 				}
@@ -642,7 +638,12 @@
 						var this_wall = next_cell.walls[i];
 						var this_neighbor = this_wall.neighbor(next_cell);
 						if (this_neighbor) {
-							if (this_neighbor.visited()) {
+							// The start cell has no open walls until something
+							// connects to it, so it has to be counted as part of
+							// the maze explicitly.  Otherwise it gets put back on
+							// the frontier and later connects a second time,
+							// creating a loop.
+							if (this_neighbor.visited() || this_neighbor == start) {
 								visited_neighbor_walls.push(this_wall);
 							} else {
 								unvisited_neighbors.push(this_neighbor);
@@ -653,19 +654,10 @@
 					// unvisited neighbors.  Unvisited neighbors get added to
 					// the frontier list while one of the visited neighbors
 					// will be the lucky neighbor to which we'll connect.
-					if (visited_neighbor_walls.length) {
-						var connect_to_num = Math.floor(Math.random() * visited_neighbor_walls.length);
-						var connect_to_wall = visited_neighbor_walls[connect_to_num];
-					} else {
-						// There are no visited neighbors, which will only occur
-						// when we're at the start.
-						for (var connect_to_num=0 ; connect_to_num < next_cell.walls.length ; connect_to_num++) {
-							if (next_cell.walls[connect_to_num].neighbor(next_cell) == start) {
-								var connect_to_wall = next_cell.walls[connect_to_num];
-								break;
-							}
-						}
-					}
+					// Every frontier cell touches the maze, so there is
+					// always at least one visited neighbor.
+					var connect_to_num = Math.floor(Math.random() * visited_neighbor_walls.length);
+					var connect_to_wall = visited_neighbor_walls[connect_to_num];
 
 					connect_to_wall.open();
 
@@ -817,7 +809,7 @@
 						var wall_num = must_visit.indexOf(true);
 						var neighbor = cell.walls[wall_num].neighbor(cell);
 						cell.walls[wall_num].open();
-						var backtrack = arguments.callee(neighbor,cell.walls[wall_num],depth+1);
+						var backtrack = recursive_maze(neighbor,cell.walls[wall_num],depth+1);
 						if (backtrack) {
 							cell.walls[wall_num].close();
 							return false;
@@ -888,7 +880,7 @@
 						if (pattern[wall_num] == 'u') {
 							var neighbor = cell.walls[wall_num].neighbor(cell);
 							cell.walls[wall_num].open();
-							var backtrack = arguments.callee(neighbor,cell.walls[wall_num],depth+1);
+							var backtrack = recursive_maze(neighbor,cell.walls[wall_num],depth+1);
 							if (backtrack) {
 								cell.walls[wall_num].close();
 								backtracked = true;
@@ -947,7 +939,7 @@
 						var neighbor = cell.walls[wall_num].neighbor(cell);
 						if (neighbor && !neighbor.visited()) {
 							cell.walls[wall_num].open();
-							var winner = arguments.callee(neighbor,cell.walls[wall_num],depth+1);
+							var winner = recursive_maze(neighbor,cell.walls[wall_num],depth+1);
 							if (winner) return true;
 							cell.walls[wall_num].close();
 						}
@@ -982,7 +974,7 @@
 							if (neighbor) {
 								if (!neighbor.serial) {
 									wall.open();
-									var ret=arguments.callee(neighbor,wall,serial,depth-1);
+									var ret=drunk_walk(neighbor,wall,serial,depth-1);
 									if (!ret) return false;
 								} else if (neighbor.serial != serial) {
 									wall.open();
@@ -1025,16 +1017,32 @@
 				this.find_depth(this.start_cell(), null, 0);
 			}
 
-			// Recursively finds the depths of all cells given a starting
-			// point.  Make sure to do this before opening the start and
-			// end.  This will also point all "entry walls" to the
-			// beginning.
+			// Finds the depths of all cells given a starting point.  Make
+			// sure to do this before opening the start and end.  This will
+			// also point all "entry walls" to the beginning.  This uses an
+			// explicit stack rather than recursion so that large mazes
+			// don't overflow the call stack.
 			Maze.prototype.find_depth = function(cell,entry_wall,depth) {
-				cell.depth = depth;
-				cell.entry_wall = entry_wall;
-				for (var k=0 ; k<cell.walls.length; k++) {
-					if (cell.walls[k] != entry_wall && cell.walls[k].is_open()) {
-						arguments.callee(cell.walls[k].neighbor(cell),cell.walls[k],depth+1);
+				var stack = [[cell, entry_wall, depth]];
+				var seen = new Set();
+				while (stack.length > 0) {
+					var item = stack.pop();
+					var this_cell = item[0];
+					var this_entry_wall = item[1];
+					var this_depth = item[2];
+					// A maze has no loops, so seeing a cell twice means the
+					// generator has a bug.  Fail rather than loop forever.
+					if (seen.has(this_cell)) {
+						throw new Error("Maze contains a loop - cannot compute depths.");
+					}
+					seen.add(this_cell);
+					this_cell.depth = this_depth;
+					this_cell.entry_wall = this_entry_wall;
+					for (var k=0 ; k<this_cell.walls.length; k++) {
+						var wall = this_cell.walls[k];
+						if (wall != this_entry_wall && wall.is_open()) {
+							stack.push([wall.neighbor(this_cell), wall, this_depth+1]);
+						}
 					}
 				}
 			}
@@ -1166,7 +1174,7 @@
 						points_tracker[y][x] = new Point(x,y);
 						all_points.push(points_tracker[y][x]);
 						points_tracker[y][x+2] = new Point(x+2,y);
-						all_points.push(points_tracker[y][x]);
+						all_points.push(points_tracker[y][x+2]);
 						// Build horizontal walls
 						all_walls.push(new Wall(points_tracker[y][x],points_tracker[y][x+2]));
 					}
@@ -1174,7 +1182,7 @@
 
 				// Next, make the points - odd lines
 				for (var y = 1 ; y < ysize+1 ; y += 2) {
-					points_tracker[y] = Array(ysize+1);
+					points_tracker[y] = Array(xsize+1);
 					// First, put a lone point at 0,0
 					points_tracker[y][0] = new Point(0,y);
 					all_points.push(points_tracker[y][0]);
@@ -1185,7 +1193,7 @@
 						points_tracker[y][x] = new Point(x,y);
 						all_points.push(points_tracker[y][x]);
 						points_tracker[y][x+2] = new Point(x+2,y);
-						all_points.push(points_tracker[y][x]);
+						all_points.push(points_tracker[y][x+2]);
 						// Build horizontal walls
 						all_walls.push(new Wall(points_tracker[y][x],points_tracker[y][x+2]));
 					}
@@ -1380,8 +1388,8 @@
 				this.ysize = ysize;
 
 				// Setting the recurring pattern on a 7x7 grid
-				xarraysize = xsize * 6 / 2 + 1;
-				yarraysize = ysize * 6 / 2 + 1;
+				var xarraysize = xsize * 6 / 2 + 1;
+				var yarraysize = ysize * 6 / 2 + 1;
 
 				// Offsets
 				var offsets = [
@@ -1628,7 +1636,7 @@
 				for (var x=2 ; x < xsize ; x+=3) {
 					for (var y=1 ; y < ysize ; y+=2) {
 						// The cell at x,y is a "center" cell.  I'll make it "1,1" for purposes of this.
-						center = points_tracker[y][x];
+						var center = points_tracker[y][x];
 						center.x = ((center.x-2)/3*2+1) * scale_offset;
 						center.y = center.y * scale_offset;
 
@@ -1958,7 +1966,7 @@
 				triangles_to_points_and_walls(triangles, all_points, all_walls);
 				// Make start and end - set to greatest x and least x, but only
 				// points that have more than one wall attached.
-				points_with_multiple_walls = all_points.filter(p => p.walls.length > 1);
+				var points_with_multiple_walls = all_points.filter(p => p.walls.length > 1);
 				points_with_multiple_walls.sort((a,b) => a.x-b.x)
 
 				maze.start_point = points_with_multiple_walls[0];
@@ -2483,7 +2491,12 @@
 
 			// Actually makes the maze
 			function make_a_maze() {
-				var maze = new Maze(xsize, ysize, maze_style, maze_algorithm);
+				try {
+					var maze = new Maze(xsize, ysize, maze_style, maze_algorithm);
+				} catch (e) {
+					alert(e.message || e);
+					return;
+				}
 
 				// With the maze created, we'll display it
 				destroy_svg_element("svg-container");
