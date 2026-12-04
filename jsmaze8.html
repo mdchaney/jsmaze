@@ -80,11 +80,6 @@
 
 			var args=get_args();
 
-			// Basically, this array "converts" any number 0-15 to its
-			// binary equivalent as a string, which is useful for the use
-			// with the above stylesheet.
-			var to_bin=['0000', '0001', '0010', '0011', '0100', '0101', '0110', '0111', '1000', '1001', '1010', '1011', '1100', '1101', '1110', '1111'];
-
 			// Dir:     0 1 2 3
 			//          N E S W
 			var deltax=[0,1,0,-1];
@@ -137,8 +132,6 @@
 
 			// These are the solver directions to follow right wall
 			var right_solve_directions = [[1,0,3], [2,1,0], [3,2,1], [0,3,2]];
-			// These are the solver directions to follow left wall
-			var left_solve_directions = [[3,0,1], [0,1,2], [1,2,3], [2,3,0]];
 
 			var xsize=parseInt(args['xsize']);
 			var ysize=parseInt(args['ysize']);
@@ -177,8 +170,6 @@
 				straight_preference=1.0;
 			}
 
-			var show_backtracks=args['b'];
-
 			// For each cell, we need to keep state.  Walls are booleans,
 			// and consist of horizontal walls and vertical walls.  We can
 			// determine which walls belong to a cell using wall_offsets
@@ -207,28 +198,62 @@
 				return !get_wall(x,y,dir);
 			}
 
+			// Follows the right wall from x,y to the goal.  This keeps
+			// its own stack of cells rather than recursing, since the
+			// path through a unicursal maze visits every cell and would
+			// overflow the call stack on a large maze.
 			function* solve_maze(x,y,dir,goalx,goaly) {
-				yield { action: 'solve', x: x, y: y, dir: dir };
-				if (x==goalx && y==goaly) {
-					yield { action: 'open-end', x: x, y: y, dir: 0 };
-					yield { action: 'solve-done' };
-					return true;
-				} else {
-					for (var new_dir of right_solve_directions[dir]) {
-						if (may_solve(x, y, new_dir)) {
-							var i=x+deltax[new_dir];
-							var j=y+deltay[new_dir];
-							if (yield* solve_maze(x+deltax[new_dir], y+deltay[new_dir], new_dir, goalx, goaly)) {
-								return true;
-							}
+				var stack = [];
+				var cell = { x: x, y: y, dir: dir, next: 0 };
+				while (true) {
+					if (cell) {
+						yield { action: 'solve', x: cell.x, y: cell.y, dir: cell.dir };
+						if (cell.x==goalx && cell.y==goaly) {
+							yield { action: 'open-end', x: cell.x, y: cell.y, dir: 0 };
+							yield { action: 'solve-done' };
+							return true;
 						}
+						stack.push(cell);
+						cell = null;
 					}
-					yield { action: 'solve-backtrack', x: x, y: y, dir: dir };
-					return false;
+					if (stack.length == 0) return false;
+					var top = stack[stack.length-1];
+					if (top.next < 3) {
+						var new_dir = right_solve_directions[top.dir][top.next++];
+						if (may_solve(top.x, top.y, new_dir)) {
+							cell = { x: top.x+deltax[new_dir], y: top.y+deltay[new_dir], dir: new_dir, next: 0 };
+						}
+					} else {
+						stack.pop();
+						yield { action: 'solve-backtrack', x: top.x, y: top.y, dir: top.dir };
+					}
 				}
 			}
 
+			// Builds a standard recursive backtracker maze, keeping its
+			// own stack of cells rather than recursing so that large
+			// mazes don't overflow the call stack.
 			function make_maze(x,y,depth,dir) {
+				var stack = [enter_cell(x,y,depth,dir)];
+				while (stack.length > 0) {
+					var top = stack[stack.length-1];
+					if (top.next < top.dirs.length) {
+						var new_dir = top.dirs[top.next++];
+						var i = top.x+deltax[new_dir];
+						var j = top.y+deltay[new_dir];
+						// it should always be in bounds, this is a sanity check
+						if (in_bounds(i,j) && unvisited(i,j)) {
+							stack.push(enter_cell(i,j,top.depth+1,new_dir));
+						}
+					} else {
+						stack.pop();
+					}
+				}
+			}
+
+			// Enter a cell while building the maze, and return the
+			// order in which to try its neighbors.
+			function enter_cell(x,y,depth,dir) {
 
 				// remove the wall where we entered
 				remove_wall(x,y,reverse_dirs[dir]);
@@ -240,7 +265,7 @@
 				if (depth>maxdepth) maxdepth=depth;
 				depths[x][y]=depth;
 
-				var i,j,k,new_dir,straightness;
+				var straightness;
 
 				var lr=(Math.random()>=right_preference ? 0 : 1);
 
@@ -258,16 +283,7 @@
 					straightness=Math.floor(Math.random()*2.999999);
 				}
 
-				for (new_dir of perms[dir][straightness][lr]) {
-					i=x+deltax[new_dir];
-					j=y+deltay[new_dir];
-					// it should always be in bounds, this is a sanity check
-					if (in_bounds(i,j)) {
-						if (unvisited(i,j)) {
-							make_maze(i,j,depth+1,new_dir);
-						}
-					}
-				}
+				return { x: x, y: y, depth: depth, dirs: perms[dir][straightness][lr], next: 0 };
 			}
 
 			function in_bounds(x,y) {
@@ -296,12 +312,12 @@
 			}
 
 			function get_wall(x,y,dir) {
-				wall_type = wall_types[dir];
+				var wall_type = wall_types[dir];
 				return walls[wall_type][x+wall_offsets[wall_type]['x'][dir]][y+wall_offsets[wall_type]['y'][dir]];
 			}
 
 			function set_wall(x,y,dir,val) {
-				wall_type = wall_types[dir];
+				var wall_type = wall_types[dir];
 				walls[wall_type][x+wall_offsets[wall_type]['x'][dir]][y+wall_offsets[wall_type]['y'][dir]] = val;
 			}
 
@@ -334,7 +350,7 @@
 			function test_get_straightness() {
 				var counts = new Array(11);
 				for (var seed=0; seed<=10; seed++) {
-					these_counts = [0,0,0];
+					var these_counts = [0,0,0];
 					for (var x=0; x<50000; x++) {
 						var straightness = get_straightness(seed/10.0);
 						these_counts[straightness] += 1;
@@ -382,17 +398,16 @@
 			}
 
 			function clear_walls() {
-				// Create the horizontal walls, all set to "true" except
-				// first and last
+				// Create the horizontal walls, all set to "false".
+				// set_initial_walls will add the interior walls.
 				walls = { 'h': false, 'v': false };
-				walls['h'] = new Array(ysize+1);
+				walls['h'] = new Array(xsize);
 				for (var x=0 ; x<xsize ; x++) {
 					walls['h'][x] = new Array(ysize+1).fill(false);
 				}
 
-				// Create the vertical walls, all set to "true" except first
+				// Create the vertical walls, all set to "false"
 				walls['v'] = new Array(xsize+1);
-				// and last
 				for (var x=0 ; x<xsize+1 ; x++) {
 					walls['v'][x] = new Array(ysize).fill(false);
 				}
@@ -415,15 +430,15 @@
 			}
 
 			function make_unicursal() {
-				new_walls = { 'h': false, 'v': false };
-				new_walls['h'] = new Array(ysize*2-1);
+				// Each cell becomes a 2x2 block of cells.  Start with
+				// no walls, then copy the old walls over at double size.
+				var new_walls = { 'h': false, 'v': false };
+				new_walls['h'] = new Array(xsize*2-1);
 				for (var x=0 ; x<xsize*2-1 ; x++) {
 					new_walls['h'][x] = new Array(ysize*2-1).fill(false);
 				}
 
-				// Create the vertical walls, all set to "true" except first
 				new_walls['v'] = new Array(xsize*2-1);
-				// and last
 				for (var x=0 ; x<xsize*2-1 ; x++) {
 					new_walls['v'][x] = new Array(ysize*2-1).fill(false);
 				}
@@ -444,7 +459,10 @@
 					}
 				}
 
-				// Create new interior walls
+				// Wherever the old cell had an opening, build a wall down
+				// the middle of that passage.  This splits every corridor
+				// into two lanes that join at the dead ends, so the maze
+				// becomes a single path.
 				for (var x=1; x<xsize-1; x++) {
 					for (var y=1; y<ysize-1; y++) {
 						for (var dir=0; dir<4; dir++) {
@@ -482,7 +500,6 @@
 
 				make_maze(startx, starty, 0, start_direction);
 
-				var initial_walls = walls;
 				make_unicursal();
 
 				var table = document.getElementById('maze');
@@ -639,6 +656,11 @@
 						stop_interval();
 					}
 				});
+
+				// Start drawing right away at the default speed (steps per
+				// second); drag the slider to 0 to pause.
+				speeder.value = 1000.0 / delay;
+				change_interval(delay);
 			}
 
 			add_body_onload(init);
@@ -654,11 +676,11 @@
 				into two parts.  It creates a unicursal maze with the
 				entrance and exit side by side.
 				The maze is set in a square grid using an HTML table
-				for display.  Parameters are xsize, ysize, l for left/right
+				for display.  Parameters are xsize, ysize, r for left/right
 				preference (0 left, 1 right), and s for straightness preference
 				(-1 really straight, 0 normal, 1 really curvy).
 			</p>
-			<input type="range" id="speed" min="0" max="1000.0" step="1" value="0" list="tickmarks">
+			<input type="range" id="speed" min="0" max="1000.0" step="1" value="10" list="tickmarks">
 			<datalist id="tickmarks">
 				<option value="0" label="0"></option>
 				<option value="250" label="250"></option>
