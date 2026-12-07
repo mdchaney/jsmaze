@@ -616,21 +616,58 @@
 					this.end_wall.open();
 				}
 
+				// Remove any non-endpoint cell with at most one neighboring
+				// cell (such as dead-end corner triangles), detaching its
+				// exterior walls and leaving its shared wall as the new outer
+				// boundary.  Repeats until no non-endpoint dead ends remain.
+				trim_dead_end_cells() {
+					const start_cell = this.start_cell();
+					const end_cell = this.end_cell();
+					let changed = true;
+					while (changed) {
+						changed = false;
+						for (let i = this.cells.length - 1; i >= 0; i--) {
+							const cell = this.cells[i];
+							if (cell === start_cell || cell === end_cell) continue;
+							if (cell.neighbors().length <= 1) {
+								this.cells.splice(i, 1);
+								for (const wall of cell.walls) {
+									const ci = wall.cells.indexOf(cell);
+									if (ci >= 0) wall.cells.splice(ci, 1);
+									if (wall.cells.length === 0) {
+										const wi = this.walls.indexOf(wall);
+										if (wi >= 0) this.walls.splice(wi, 1);
+										for (const pt of wall.points) {
+											const pwi = pt.walls.indexOf(wall);
+											if (pwi >= 0) pt.walls.splice(pwi, 1);
+										}
+									}
+								}
+								changed = true;
+							}
+						}
+					}
+				}
+
 				// Sets the "set" for the walls on each side of the
-				// entrance/exit
+				// entrance/exit.  Uses an explicit stack so large unicursal
+				// mazes with long wall trees don't overflow the call stack.
 				set_wall_sets() {
-					const find_wall_set = (starting_point, orig_wall, set) => {
-						for (const wall of starting_point.walls) {
-							if (wall !== orig_wall && !wall.is_open()) {
-								wall.set = set;
-								const other_end = wall.other_end(starting_point);
-								find_wall_set(other_end, wall, set);
+					const find_wall_set = (starting_point, set) => {
+						const stack = [[starting_point, null]];
+						while (stack.length > 0) {
+							const [pt, orig_wall] = stack.pop();
+							for (const wall of pt.walls) {
+								if (wall !== orig_wall && !wall.is_open() && wall.set === null) {
+									wall.set = set;
+									stack.push([wall.other_end(pt), wall]);
+								}
 							}
 						}
 					};
 
-					find_wall_set(this.start_wall.points[0], null, 0);
-					find_wall_set(this.start_wall.points[1], null, 1);
+					find_wall_set(this.start_wall.points[0], 0);
+					find_wall_set(this.start_wall.points[1], 1);
 				}
 			}
 
@@ -812,29 +849,38 @@
 			// Unicursal maze - one long path from start to finish that
 			// passes through every cell, with no dead ends.  In graph
 			// terms this is a Hamiltonian path, and finding one is hard in
-			// general, so this is a backtracking search that prunes away
-			// hopeless paths as early as it can.  After each move it
-			// checks:
+			// general, so this uses an exact constraint-propagating search
+			// followed by a fixed-endpoint path-mixing pass:
 			//
-			// 1. Every unvisited cell must still be reachable from the
-			//    end cell without crossing the path.  If the path has cut
-			//    off a pocket of cells it can never come back for them.
-			// 2. Every unvisited cell needs two ways in and out (the end
-			//    cell needs only one).  A cell that's down to exactly two,
-			//    one of which is the head of the path, must be visited
-			//    next.  If two cells both demand that, we backtrack.
-			// 3. If the cells can be colored like a checkerboard (square,
-			//    hexagonal, diamond, and others), the path alternates
-			//    colors, so the colors of the cells that are left have
-			//    to balance out.  This also catches sizes that can never
-			//    work, such as a square maze with both sides even.
-			//
-			// The search is done with an explicit stack instead of
-			// recursion so large mazes don't overflow the call stack.  If
-			// a search spends too long backtracking it starts over with
-			// new random choices, which is much faster than grinding
-			// through a bad early decision.
+			// 1. Edge-state propagation (Rubin's algorithm): every cell
+			//    needs target degree 2 (1 for start and end).  Any cell
+			//    whose remaining available edges equal its target forces
+			//    all of them to be REQUIRED; any cell that has already met
+			//    its target marks all other incident edges FORBIDDEN.
+			//    Forced chains are tracked in O(1) so cycle-closing edges
+			//    and premature start-to-end shortcuts are forbidden as
+			//    soon as they appear.
+			// 2. Bottleneck & parity pruning (Tarjan's algorithm): after
+			//    propagation settles, every remaining cell must stay
+			//    reachable from the active head, and any articulation
+			//    point can cut off only one pocket, which must contain the
+			//    end cell (and balance checkerboard colors on bipartite
+			//    tilings).  Any cut vertex also enforces exact 1-edge-in /
+			//    1-edge-out deductions on its two sides, feeding back into
+			//    edge propagation until a fixpoint is reached.
+			// 3. Bidirectional Warnsdorff branching + Luby restarts: when
+			//    a choice is needed, branch from whichever active end
+			//    (start-chain or end-chain) has fewer options, preferring
+			//    tighter neighbors (with random tie-breaking).  Exhausting
+			//    the search tree without hitting a limit proves no path
+			//    exists; stalling triggers a Luby-scheduled restart.
+			// 4. Fixed-endpoint path mixing: once a valid path is found,
+			//    random 2-opt subpath reversals and 3-opt reconnections
+			//    scramble away Warnsdorff boundary bias while keeping the
+			//    start and end cells fixed.
 			Maze.maze_styles.unicursal_pruned = function() {
+				this.trim_dead_end_cells();
+
 				var cells = this.cells;
 				var n = cells.length;
 
@@ -847,35 +893,64 @@
 					throw "Cannot create unicursal maze - start and end are the same cell.";
 				}
 
-				// neighbors[i] is a list of distinct neighbor cell numbers
-				// and neighbor_walls[i][k] is the list of walls between cell
-				// i and neighbor k.  Two cells can share more than one wall.
+				// neighbors[i] is a list of distinct neighbor cell numbers,
+				// neighbor_edges[i][k] is the undirected edge index, and
+				// neighbor_walls[i][k] is the list of walls between cell i
+				// and neighbor k.  Two cells can share more than one wall.
 				var neighbors = new Array(n);
+				var neighbor_edges = new Array(n);
 				var neighbor_walls = new Array(n);
 				for (var i=0 ; i<n ; i++) {
 					neighbors[i] = [];
+					neighbor_edges[i] = [];
 					neighbor_walls[i] = [];
+				}
+
+				var edge_u_arr = [];
+				var edge_v_arr = [];
+				for (var i=0 ; i<n ; i++) {
 					for (var k=0 ; k<cells[i].walls.length ; k++) {
 						var wall = cells[i].walls[k];
 						var neighbor = wall.neighbor(cells[i]);
 						if (!neighbor) continue;
-						var at = neighbors[i].indexOf(neighbor.unicursal_index);
+						var nb = neighbor.unicursal_index;
+						var at = neighbors[i].indexOf(nb);
 						if (at < 0) {
-							neighbors[i].push(neighbor.unicursal_index);
+							neighbors[i].push(nb);
 							neighbor_walls[i].push([wall]);
+							if (i < nb) {
+								var eid = edge_u_arr.length;
+								edge_u_arr.push(i);
+								edge_v_arr.push(nb);
+								neighbor_edges[i].push(eid);
+							} else {
+								neighbor_edges[i].push(-1);
+							}
 						} else {
 							neighbor_walls[i][at].push(wall);
 						}
 					}
 				}
+				var m = edge_u_arr.length;
+				var edge_u = new Int32Array(edge_u_arr);
+				var edge_v = new Int32Array(edge_v_arr);
+				for (var eid=0 ; eid<m ; eid++) {
+					var u = edge_u[eid], v = edge_v[eid];
+					neighbor_edges[v][neighbors[v].indexOf(u)] = eid;
+				}
 
-				function adjacent(a, b) {
-					return neighbors[a].indexOf(b) >= 0;
+				function find_edge(a, b) {
+					var nb = neighbors[a];
+					for (var k=0 ; k<nb.length ; k++) {
+						if (nb[k] == b) return neighbor_edges[a][k];
+					}
+					return -1;
 				}
 
 				// Try to color the cells like a checkerboard.  If that
 				// works, the parity check can be used.
-				var color = new Array(n).fill(-1);
+				var color = new Int8Array(n);
+				for (var i=0 ; i<n ; i++) color[i] = -1;
 				var bipartite = true;
 				for (var i=0 ; i<n && bipartite ; i++) {
 					if (color[i] >= 0) continue;
@@ -883,8 +958,9 @@
 					var queue = [i];
 					while (queue.length > 0 && bipartite) {
 						var c = queue.pop();
-						for (var k=0 ; k<neighbors[c].length ; k++) {
-							var nb = neighbors[c][k];
+						var nbs = neighbors[c];
+						for (var k=0 ; k<nbs.length ; k++) {
+							var nb = nbs[k];
 							if (color[nb] < 0) {
 								color[nb] = 1 - color[c];
 								queue.push(nb);
@@ -896,44 +972,9 @@
 					}
 				}
 
-				// Search state.  "remaining" and "color_count" count only
-				// cells that aren't on the path, and free_count[i] is the
-				// number of cell i's neighbors that aren't on the path.
-				var visited, free_count, remaining, color_count;
-				var flood_mark = new Int32Array(n), flood_serial = 0;
-
-				function visit(c) {
-					visited[c] = 1;
-					remaining--;
-					if (bipartite) color_count[color[c]]--;
-					for (var k=0 ; k<neighbors[c].length ; k++) {
-						free_count[neighbors[c][k]]--;
-					}
-				}
-
-				function unvisit(c) {
-					visited[c] = 0;
-					remaining++;
-					if (bipartite) color_count[color[c]]++;
-					for (var k=0 ; k<neighbors[c].length ; k++) {
-						free_count[neighbors[c][k]]++;
-					}
-				}
-
-				// Can unvisited cell u still be passed through (or ended
-				// at, for the end cell) given that "head" is the end of
-				// the path?
-				function has_enough_exits(u, head) {
-					var exits = free_count[u] + (adjacent(u, head) ? 1 : 0);
-					return exits >= (u == e ? 1 : 2);
-				}
-
 				// For checkerboard-colored mazes: can a path from cell x to
 				// cell y pass through a set of cells, of which "same" are
-				// x's color and "other" are the other color?  The path
-				// alternates colors, so an even number of cells has to be
-				// split evenly with x and y different colors, and an odd
-				// number has one extra of x's color with y the same color.
+				// x's color and "other" are the other color?
 				function balanced(x, y, same, other) {
 					if ((same + other) % 2 == 0) {
 						return same == other && color[x] != color[y];
@@ -942,68 +983,273 @@
 					}
 				}
 
-				// Returns true if the path, with "head" just added after
-				// "prev", might still be completed.
-				function still_possible(head, prev) {
-					if (remaining == 0) return head == e;
-					if (head == e) return false;
-					if (free_count[head] == 0) return false;
-
-					// The previous head's neighbors just lost a way out
-					if (prev !== null) {
-						for (var k=0 ; k<neighbors[prev].length ; k++) {
-							var u = neighbors[prev][k];
-							if (!visited[u] && !has_enough_exits(u, head)) return false;
-						}
+				// Quick global parity check before doing any search
+				var init_colors = [0, 0];
+				if (bipartite) {
+					for (var i=0 ; i<n ; i++) init_colors[color[i]]++;
+					if (!balanced(s, e, init_colors[color[s]], init_colors[1 - color[s]])) {
+						throw "No single path can pass through every cell of this maze.  Try a different size or style.";
 					}
-
-					// At most one neighbor can insist on being next
-					var forced = 0;
-					for (var k=0 ; k<neighbors[head].length ; k++) {
-						var u = neighbors[head][k];
-						if (!visited[u] && u != e && free_count[u] == 1) forced++;
-					}
-					if (forced > 1) return false;
-
-					// The rest of the path runs from head through every
-					// unvisited cell to the end, alternating colors.
-					if (bipartite && !balanced(head, e, color_count[color[head]] + 1, color_count[1 - color[head]])) {
-						return false;
-					}
-
-					return no_bad_bottlenecks(head);
 				}
 
-				// The rest of the path has to run from head to the end
-				// through every unvisited cell.  So every unvisited cell
-				// must be reachable from head, and no single cell can be a
-				// bottleneck that the path can't get through properly.  If
-				// removing a cell cuts off a pocket of cells, the path can
-				// enter that pocket only once and never come back out, so
-				// the pocket must hold the end cell, and there can be only
-				// one such pocket.  The path then has to cover everything
-				// outside the pocket on its way to the bottleneck cell, and
-				// everything inside it on the way from there to the end, so
-				// for checkerboard-colored mazes both parts have to balance.
-				//
-				// This is Tarjan's algorithm for finding articulation
-				// points, done as a depth-first search from head.  low[c]
-				// is the earliest cell reachable from c's subtree with one
-				// jump back up the tree; if a child's subtree can't get
-				// above c, removing c cuts that subtree off.
+				// Target degrees: 1 for start and end, 2 for every other cell
+				var target = new Uint8Array(n);
+				for (var i=0 ; i<n ; i++) target[i] = 2;
+				target[s] = 1;
+				target[e] = 1;
+
+				for (var i=0 ; i<n ; i++) {
+					if (neighbors[i].length < target[i]) {
+						throw "No single path can pass through every cell of this maze.  Try a different size or style.";
+					}
+				}
+
+				// Edge states and search state
+				var UNDECIDED = 0, REQUIRED = 1, FORBIDDEN = 2;
+				var edge_state = new Uint8Array(m);
+				var req_deg = new Uint8Array(n);
+				var avail_deg = new Uint8Array(n);
+				var chain_end = new Int32Array(n);
+				var chain_len = new Int32Array(n);
+				var in_s = new Uint8Array(n);
+				var head = s;
+				var s_chain_len = 0;
+				var color_count = [0, 0];
+
+				// Undo trails for O(1) backtracking
+				var edge_trail = new Int32Array(m + 4);
+				var edge_trail_len = 0;
+				var chain_trail_node = new Int32Array(2 * m + 4);
+				var chain_trail_end = new Int32Array(2 * m + 4);
+				var chain_trail_len_val = new Int32Array(2 * m + 4);
+				var chain_trail_top = 0;
+				var ins_trail = new Int32Array(n + 4);
+				var ins_trail_top = 0;
+
+				// Propagation queue
+				var prop_edge = [];
+				var prop_state = [];
+				var prop_head = 0;
+
+				// Tarjan scratch arrays
+				var flood_mark = new Int32Array(n), flood_serial = 0;
 				var order = new Int32Array(n), low = new Int32Array(n);
 				var last_in_subtree = new Int32Array(n);
 				var search_stack = new Int32Array(n), next_neighbor = new Int32Array(n);
 				var parent = new Int32Array(n);
-				// Number of cells of each color in each cell's subtree
 				var subtree_colors = [new Int32Array(n), new Int32Array(n)];
+				var cut_p = new Int32Array(n);
+				var cut_lo = new Int32Array(n);
+				var cut_hi = new Int32Array(n);
 
-				function no_bad_bottlenecks(head) {
+				function init_state() {
+					for (var i=0 ; i<m ; i++) edge_state[i] = UNDECIDED;
+					for (var i=0 ; i<n ; i++) {
+						req_deg[i] = 0;
+						avail_deg[i] = neighbors[i].length;
+						chain_end[i] = i;
+						chain_len[i] = 0;
+						in_s[i] = 0;
+					}
+					head = s;
+					s_chain_len = 0;
+					edge_trail_len = 0;
+					chain_trail_top = 0;
+					ins_trail_top = 0;
+					if (bipartite) {
+						color_count[0] = init_colors[0];
+						color_count[1] = init_colors[1];
+						color_count[color[s]]--;
+					}
+				}
+
+				function save_mark() {
+					return [edge_trail_len, chain_trail_top, ins_trail_top, head, s_chain_len, color_count[0], color_count[1]];
+				}
+
+				function restore_mark(mark) {
+					var et = mark[0], ct = mark[1], it = mark[2];
+					while (edge_trail_len > et) {
+						var eid = edge_trail[--edge_trail_len];
+						var st = edge_state[eid];
+						var u = edge_u[eid], v = edge_v[eid];
+						if (st == REQUIRED) {
+							req_deg[u]--;
+							req_deg[v]--;
+						} else {
+							avail_deg[u]++;
+							avail_deg[v]++;
+						}
+						edge_state[eid] = UNDECIDED;
+					}
+					while (chain_trail_top > ct) {
+						chain_trail_top--;
+						var node = chain_trail_node[chain_trail_top];
+						chain_end[node] = chain_trail_end[chain_trail_top];
+						chain_len[node] = chain_trail_len_val[chain_trail_top];
+					}
+					while (ins_trail_top > it) {
+						in_s[ins_trail[--ins_trail_top]] = 0;
+					}
+					head = mark[3];
+					s_chain_len = mark[4];
+					color_count[0] = mark[5];
+					color_count[1] = mark[6];
+				}
+
+				function reset_queue() {
+					prop_edge.length = 0;
+					prop_state.length = 0;
+					prop_head = 0;
+				}
+
+				function enqueue_edge(eid, st) {
+					prop_edge.push(eid);
+					prop_state.push(st);
+				}
+
+				function enqueue_remaining_edges(v, st) {
+					var nes = neighbor_edges[v];
+					for (var k=0 ; k<nes.length ; k++) {
+						var eid = nes[k];
+						if (edge_state[eid] == UNDECIDED) {
+							enqueue_edge(eid, st);
+						}
+					}
+				}
+
+				// Advance head along REQUIRED edges already attached to the
+				// start-chain, marking interior start-chain cells in_s = 1.
+				function advance_head() {
+					while (head != e) {
+						if (head == s) {
+							if (req_deg[s] < 1) break;
+						} else {
+							if (req_deg[head] < 2) break;
+						}
+						var nbs = neighbors[head];
+						var nes = neighbor_edges[head];
+						var nxt = -1;
+						for (var k=0 ; k<nes.length ; k++) {
+							if (edge_state[nes[k]] == REQUIRED && !in_s[nbs[k]]) {
+								nxt = nbs[k];
+								break;
+							}
+						}
+						if (nxt < 0) break;
+						in_s[head] = 1;
+						ins_trail[ins_trail_top++] = head;
+						head = nxt;
+						s_chain_len++;
+						if (bipartite) color_count[color[head]]--;
+					}
+				}
+
+				// Propagate REQUIRED and FORBIDDEN edge deductions to a
+				// local fixpoint.  Returns false on contradiction.
+				function propagate() {
+					while (prop_head < prop_edge.length) {
+						var eid = prop_edge[prop_head];
+						var st = prop_state[prop_head];
+						prop_head++;
+
+						var cur = edge_state[eid];
+						if (cur == st) continue;
+						if (cur != UNDECIDED) return false;
+
+						edge_state[eid] = st;
+						edge_trail[edge_trail_len++] = eid;
+						var u = edge_u[eid], v = edge_v[eid];
+
+						if (st == FORBIDDEN) {
+							avail_deg[u]--;
+							avail_deg[v]--;
+							if (avail_deg[u] < target[u] || avail_deg[v] < target[v]) return false;
+							if (avail_deg[u] == target[u] && req_deg[u] < target[u]) {
+								enqueue_remaining_edges(u, REQUIRED);
+							}
+							if (avail_deg[v] == target[v] && req_deg[v] < target[v]) {
+								enqueue_remaining_edges(v, REQUIRED);
+							}
+						} else {
+							req_deg[u]++;
+							req_deg[v]++;
+							if (req_deg[u] > target[u] || req_deg[v] > target[v]) return false;
+
+							var a = chain_end[u];
+							var b = chain_end[v];
+							if (a == v) return false; // closes a cycle
+							var new_len = chain_len[u] + chain_len[v] + 1;
+							if ((a == s && b == e) || (a == e && b == s)) {
+								if (new_len < n - 1) return false; // premature s-e path
+							}
+
+							chain_trail_node[chain_trail_top] = a;
+							chain_trail_end[chain_trail_top] = chain_end[a];
+							chain_trail_len_val[chain_trail_top] = chain_len[a];
+							chain_trail_top++;
+
+							chain_trail_node[chain_trail_top] = b;
+							chain_trail_end[chain_trail_top] = chain_end[b];
+							chain_trail_len_val[chain_trail_top] = chain_len[b];
+							chain_trail_top++;
+
+							chain_end[a] = b;
+							chain_len[a] = new_len;
+							chain_end[b] = a;
+							chain_len[b] = new_len;
+
+							// Any undecided edge between the two ends of a
+							// forced chain would close a cycle and is forbidden
+							if (new_len < n - 1) {
+								var close_eid = find_edge(a, b);
+								if (close_eid >= 0 && edge_state[close_eid] == UNDECIDED) {
+									enqueue_edge(close_eid, FORBIDDEN);
+								}
+							}
+
+							// Any undecided edge joining the open ends of the
+							// start-chain and end-chain before all cells are
+							// covered would create a short s-e path
+							var s_end = chain_end[s];
+							var e_end = chain_end[e];
+							if (s_end != e && (a == s || b == s || a == e || b == e)) {
+								if (chain_len[s] + chain_len[e] + 1 < n - 1) {
+									var se_eid = find_edge(s_end, e_end);
+									if (se_eid >= 0 && edge_state[se_eid] == UNDECIDED) {
+										enqueue_edge(se_eid, FORBIDDEN);
+									}
+								}
+							}
+
+							if (req_deg[u] == target[u] && avail_deg[u] > target[u]) {
+								enqueue_remaining_edges(u, FORBIDDEN);
+							}
+							if (req_deg[v] == target[v] && avail_deg[v] > target[v]) {
+								enqueue_remaining_edges(v, FORBIDDEN);
+							}
+						}
+					}
+
+					advance_head();
+					return true;
+				}
+
+				// Tarjan articulation-point check on the remaining graph
+				// (non-FORBIDDEN edges outside the interior of the s-chain),
+				// plus exact 1-edge-in / 1-edge-out deductions at cut vertices.
+				// Returns 0 on contradiction, 1 if ok, 2 if new edges were
+				// queued and propagation should run again.
+				function check_bottlenecks_and_deduce() {
+					var remaining = n - 1 - s_chain_len;
+					if (remaining == 0) return head == e ? 1 : 0;
+					if (head == e) return 0;
+
 					flood_serial++;
 					var counter = 0;
 					var head_children = 0;
 					var depth = 0;
-					// Cells of each color left to cover, including head
+					var cut_count = 0;
 					var total_colors = [0, 0];
 					if (bipartite) {
 						total_colors[0] = color_count[0] + (color[head] == 0 ? 1 : 0);
@@ -1019,10 +1265,14 @@
 					search_stack[depth++] = head;
 
 					while (depth > 0) {
-						var c = search_stack[depth-1];
-						if (next_neighbor[c] < neighbors[c].length) {
-							var nb = neighbors[c][next_neighbor[c]++];
-							if (visited[nb] && nb != head) continue;
+						var c = search_stack[depth - 1];
+						var nbs = neighbors[c];
+						if (next_neighbor[c] < nbs.length) {
+							var idx = next_neighbor[c]++;
+							var eid = neighbor_edges[c][idx];
+							if (edge_state[eid] == FORBIDDEN) continue;
+							var nb = nbs[idx];
+							if (in_s[nb]) continue;
 							if (flood_mark[nb] != flood_serial) {
 								flood_mark[nb] = flood_serial;
 								order[nb] = low[nb] = counter++;
@@ -1038,7 +1288,6 @@
 								low[c] = order[nb];
 							}
 						} else {
-							// Done with c - its whole subtree has been seen
 							depth--;
 							last_in_subtree[c] = counter - 1;
 							var p = parent[c];
@@ -1049,123 +1298,392 @@
 									subtree_colors[1][p] += subtree_colors[1][c];
 								}
 								if (p != head && low[c] >= order[p]) {
-									// Removing p cuts off c's subtree.
-									// That's fine only if the end is in
-									// there and it's the only pocket.
-									if (p == e) return false;
-									if (flood_mark[e] != flood_serial || order[e] < order[c] || order[e] > last_in_subtree[c]) return false;
-									if (bottleneck_pockets[p] == flood_serial) return false;
-									bottleneck_pockets[p] = flood_serial;
+									if (p == e) return 0;
+									if (flood_mark[e] != flood_serial || order[e] < order[c] || order[e] > last_in_subtree[c]) return 0;
 									if (bipartite) {
-										// From p through the pocket to the end
 										var pc = color[p];
-										if (!balanced(p, e, subtree_colors[pc][c] + 1, subtree_colors[1 - pc][c])) return false;
-										// From head through everything else to p
+										if (!balanced(p, e, subtree_colors[pc][c] + 1, subtree_colors[1 - pc][c])) return 0;
 										var hc = color[head];
-										if (!balanced(head, p, total_colors[hc] - subtree_colors[hc][c], total_colors[1 - hc] - subtree_colors[1 - hc][c])) return false;
+										if (!balanced(head, p, total_colors[hc] - subtree_colors[hc][c], total_colors[1 - hc] - subtree_colors[1 - hc][c])) return 0;
+									}
+									cut_p[cut_count] = p;
+									cut_lo[cut_count] = order[c];
+									cut_hi[cut_count] = last_in_subtree[c];
+									cut_count++;
+								}
+							}
+						}
+					}
+
+					if (counter != remaining + 1 || head_children != 1) return 0;
+
+					// Each cut vertex p separates head (outside) from e
+					// (inside), so any valid path uses exactly one edge from p
+					// to each side.
+					var deduced = false;
+					for (var ci=0 ; ci<cut_count ; ci++) {
+						var p = cut_p[ci], lo = cut_lo[ci], hi = cut_hi[ci];
+						var nbs = neighbors[p], nes = neighbor_edges[p];
+						var in_req = 0, in_avail = 0, in_undec = -1;
+						var out_req = 0, out_avail = 0, out_undec = -1;
+						for (var k=0 ; k<nes.length ; k++) {
+							var eid = nes[k];
+							var st = edge_state[eid];
+							if (st == FORBIDDEN) continue;
+							var w = nbs[k];
+							if (in_s[w]) continue;
+							var ow = order[w];
+							if (ow >= lo && ow <= hi) {
+								in_avail++;
+								if (st == REQUIRED) in_req++;
+								else in_undec = eid;
+							} else {
+								out_avail++;
+								if (st == REQUIRED) out_req++;
+								else out_undec = eid;
+							}
+						}
+						if (in_req > 1 || out_req > 1 || in_avail == 0 || out_avail == 0) return 0;
+						if (in_avail == 1 && in_req == 0) {
+							enqueue_edge(in_undec, REQUIRED);
+							deduced = true;
+						} else if (in_req == 1 && in_avail > 1) {
+							for (var k=0 ; k<nes.length ; k++) {
+								var eid = nes[k];
+								if (edge_state[eid] == UNDECIDED && !in_s[nbs[k]]) {
+									var ow = order[nbs[k]];
+									if (ow >= lo && ow <= hi) {
+										enqueue_edge(eid, FORBIDDEN);
+										deduced = true;
+									}
+								}
+							}
+						}
+						if (out_avail == 1 && out_req == 0) {
+							enqueue_edge(out_undec, REQUIRED);
+							deduced = true;
+						} else if (out_req == 1 && out_avail > 1) {
+							for (var k=0 ; k<nes.length ; k++) {
+								var eid = nes[k];
+								if (edge_state[eid] == UNDECIDED && !in_s[nbs[k]]) {
+									var ow = order[nbs[k]];
+									if (ow < lo || ow > hi) {
+										enqueue_edge(eid, FORBIDDEN);
+										deduced = true;
 									}
 								}
 							}
 						}
 					}
 
-					// Everything must be reachable, and the path can't
-					// split at head itself.
-					return counter == remaining + 1 && head_children == 1;
-				}
-				var bottleneck_pockets = new Int32Array(n);
-
-				// The order in which to try the next cells from "head".  A
-				// forced cell goes alone, otherwise it's random.
-				function next_choices(head) {
-					var choices = [];
-					for (var k=0 ; k<neighbors[head].length ; k++) {
-						var u = neighbors[head][k];
-						if (visited[u]) continue;
-						if (u != e && free_count[u] == 1) return [u];
-						choices.push(u);
-					}
-					var order = random_perm(choices.length);
-					return order.map(function(x) { return choices[x]; });
+					return deduced ? 2 : 1;
 				}
 
-				// One search attempt.  Returns the path as a list of cell
-				// numbers, null if it ran out of steps, or false if it
-				// proved that there is no path at all.
-				//
-				// A search that goes wrong early can spend forever trying
-				// every way to finish a path that was doomed from the
-				// start.  So if it goes "stall_limit" steps without getting
-				// any farther along, it jumps back to a random point on
-				// the path and carries on from there with new choices.
-				// After a jump, running out of choices no longer proves
-				// that there's no path, since some were skipped.
-				function attempt(max_steps, stall_limit) {
-					visited = new Uint8Array(n);
-					free_count = new Int32Array(n);
-					for (var i=0 ; i<n ; i++) free_count[i] = neighbors[i].length;
-					remaining = n;
-					color_count = [0, 0];
-					if (bipartite) {
-						for (var i=0 ; i<n ; i++) color_count[color[i]]++;
+				function propagate_and_check() {
+					while (true) {
+						if (!propagate()) return false;
+						if (s_chain_len == n - 1) return true;
+						reset_queue();
+						var res = check_bottlenecks_and_deduce();
+						if (res == 0) return false;
+						if (res == 1) return true;
 					}
+				}
 
-					visit(s);
-					if (!still_possible(s, null)) return false;
+				// Choose an undecided edge from whichever active endpoint
+				// (head or the open end of e's chain) has fewer choices,
+				// preferring neighbors with lower remaining degree.
+				function pick_branch_edge(noise) {
+					var e_end = chain_end[e];
+					var h_choices = avail_deg[head] - req_deg[head];
+					var e_choices = avail_deg[e_end] - req_deg[e_end];
+					var v = (e_choices < h_choices) ? e_end : head;
 
-					var path = [s];
-					var choices = [next_choices(s)];
-					var tried = [0];
-					var steps = 0;
-					var farthest = 1, stall = 0, jumped = false;
-
-					while (path.length > 0) {
-						var top = path.length - 1;
-						if (tried[top] < choices[top].length) {
-							var c = choices[top][tried[top]++];
-							if (visited[c]) continue;
-							visit(c);
-							if (++steps > max_steps) return null;
-							if (still_possible(c, path[top])) {
-								path.push(c);
-								if (remaining == 0) return path;
-								choices.push(next_choices(c));
-								tried.push(0);
-								if (path.length > farthest) {
-									farthest = path.length;
-									stall = 0;
-								}
-							} else {
-								unvisit(c);
-							}
-							if (++stall > stall_limit) {
-								// Stuck - jump back to a random point
-								var back_to = 1 + Math.floor(Math.random() * (path.length - 1));
-								while (path.length > back_to) {
-									unvisit(path.pop());
-									choices.pop();
-									tried.pop();
-								}
-								choices[back_to-1] = next_choices(path[back_to-1]);
-								tried[back_to-1] = 0;
-								farthest = path.length;
-								stall = 0;
-								jumped = true;
-							}
-						} else {
-							unvisit(path.pop());
-							choices.pop();
-							tried.pop();
+					var nes = neighbor_edges[v];
+					var nbs = neighbors[v];
+					var best_eid = -1;
+					var best_score = 1e9;
+					for (var k=0 ; k<nes.length ; k++) {
+						var eid = nes[k];
+						if (edge_state[eid] != UNDECIDED) continue;
+						var u = nbs[k];
+						var score = (avail_deg[u] - req_deg[u]) + Math.random() * noise;
+						if (score < best_score) {
+							best_score = score;
+							best_eid = eid;
 						}
 					}
-					return jumped ? null : false;
+					return best_eid;
+				}
+
+				function extract_path() {
+					var path = new Int32Array(n);
+					var cur = s, prev = -1;
+					for (var i=0 ; i<n ; i++) {
+						path[i] = cur;
+						if (i == n - 1) break;
+						var nes = neighbor_edges[cur];
+						var nbs = neighbors[cur];
+						for (var k=0 ; k<nes.length ; k++) {
+							if (edge_state[nes[k]] == REQUIRED && nbs[k] != prev) {
+								prev = cur;
+								cur = nbs[k];
+								break;
+							}
+						}
+					}
+					return path;
+				}
+
+				function run_initial_propagation() {
+					init_state();
+					reset_queue();
+					if (n > 2) {
+						var se = find_edge(s, e);
+						if (se >= 0) enqueue_edge(se, FORBIDDEN);
+					}
+					for (var i=0 ; i<n ; i++) {
+						if (avail_deg[i] == target[i]) {
+							enqueue_remaining_edges(i, REQUIRED);
+						}
+					}
+					return propagate_and_check();
+				}
+
+				// One search attempt.  Returns the path as an Int32Array of
+				// cell indices, null if it hit its step/stall budget, or false
+				// if it exhaustively proved no Hamiltonian path exists.
+				function attempt(max_steps, stall_limit, noise) {
+					if (!run_initial_propagation()) return false;
+					if (s_chain_len == n - 1) return extract_path();
+
+					var stack = [];
+					var steps = 0;
+					var best_edges = edge_trail_len;
+					var stall = 0;
+
+					while (true) {
+						if (s_chain_len == n - 1) return extract_path();
+
+						var eid = pick_branch_edge(noise);
+						if (eid >= 0) {
+							var mark = save_mark();
+							reset_queue();
+							enqueue_edge(eid, REQUIRED);
+							steps++;
+							if (steps > max_steps) return null;
+							if (propagate_and_check()) {
+								stack.push({ eid: eid, mark: mark, phase: 0 });
+								if (edge_trail_len > best_edges) {
+									best_edges = edge_trail_len;
+									stall = 0;
+								} else if (++stall > stall_limit) {
+									return null;
+								}
+								continue;
+							}
+							restore_mark(mark);
+							reset_queue();
+							enqueue_edge(eid, FORBIDDEN);
+							steps++;
+							if (steps > max_steps) return null;
+							if (propagate_and_check()) {
+								stack.push({ eid: eid, mark: mark, phase: 1 });
+								if (edge_trail_len > best_edges) {
+									best_edges = edge_trail_len;
+									stall = 0;
+								} else if (++stall > stall_limit) {
+									return null;
+								}
+								continue;
+							}
+							restore_mark(mark);
+							if (++stall > stall_limit) return null;
+						}
+
+						var resumed = false;
+						while (stack.length > 0) {
+							var frame = stack.pop();
+							restore_mark(frame.mark);
+							if (frame.phase == 0) {
+								reset_queue();
+								enqueue_edge(frame.eid, FORBIDDEN);
+								steps++;
+								if (steps > max_steps) return null;
+								if (propagate_and_check()) {
+									stack.push({ eid: frame.eid, mark: frame.mark, phase: 1 });
+									resumed = true;
+									if (++stall > stall_limit) return null;
+									break;
+								}
+								restore_mark(frame.mark);
+								if (++stall > stall_limit) return null;
+							}
+						}
+						if (!resumed) return false;
+					}
+				}
+
+				// Luby restart sequence: 1, 1, 2, 1, 1, 2, 4, ...
+				function luby(i) {
+					var k = 1;
+					while ((1 << k) - 1 < i) k++;
+					if (i == (1 << k) - 1) return 1 << (k - 1);
+					return luby(i - (1 << (k - 1)) + 1);
+				}
+
+				// Scramble a valid Hamiltonian path while keeping s and e
+				// fixed, using 2-opt subpath reversals and 3-opt reconnections.
+				function mix_path(path) {
+					if (n < 5) return;
+					var pos = new Int32Array(n);
+					for (var i=0 ; i<n ; i++) pos[path[i]] = i;
+
+					function is_adj(a, b) {
+						var nb = neighbors[a];
+						for (var k=0 ; k<nb.length ; k++) {
+							if (nb[k] == b) return true;
+						}
+						return false;
+					}
+
+					function reverse_seg(l, r) {
+						while (l < r) {
+							var tmp = path[l];
+							path[l] = path[r];
+							path[r] = tmp;
+							pos[path[l]] = l;
+							pos[path[r]] = r;
+							l++;
+							r--;
+						}
+					}
+
+					var buf = new Int32Array(n);
+					function apply_3opt(i, j, k, mode) {
+						var w = 0;
+						if (mode == 1) {
+							for (var p=j+1 ; p<=k ; p++) buf[w++] = path[p];
+							for (var p=i+1 ; p<=j ; p++) buf[w++] = path[p];
+						} else if (mode == 2) {
+							for (var p=j+1 ; p<=k ; p++) buf[w++] = path[p];
+							for (var p=j ; p>=i+1 ; p--) buf[w++] = path[p];
+						} else if (mode == 3) {
+							for (var p=k ; p>=j+1 ; p--) buf[w++] = path[p];
+							for (var p=i+1 ; p<=j ; p++) buf[w++] = path[p];
+						} else {
+							for (var p=j ; p>=i+1 ; p--) buf[w++] = path[p];
+							for (var p=k ; p>=j+1 ; p--) buf[w++] = path[p];
+						}
+						for (var t=0 ; t<w ; t++) {
+							var v = buf[t];
+							path[i + 1 + t] = v;
+							pos[v] = i + 1 + t;
+						}
+					}
+
+					var attempts = Math.min(Math.max(n * 10, 300), 15000);
+					var max_moves = Math.min(Math.max(n * 3, 100), 3000);
+					var moves = 0;
+
+					for (var it=0 ; it<attempts && moves<max_moves ; it++) {
+						var i = Math.floor(Math.random() * (n - 2));
+						var a1 = path[i], a2 = path[i + 1];
+						var nbs1 = neighbors[a1];
+						var start_k = Math.floor(Math.random() * nbs1.length);
+						var moved = false;
+
+						// Try 2-opt subpath reversal first
+						for (var t=0 ; t<nbs1.length ; t++) {
+							var x = nbs1[(start_k + t) % nbs1.length];
+							var j = pos[x];
+							if (j > i + 1 && j < n - 1) {
+								if (is_adj(a2, path[j + 1])) {
+									reverse_seg(i + 1, j);
+									moves++;
+									moved = true;
+									break;
+								}
+							} else if (j < i - 1 && j >= 0) {
+								if (is_adj(a2, path[j + 1])) {
+									reverse_seg(j + 1, i);
+									moves++;
+									moved = true;
+									break;
+								}
+							}
+						}
+						if (moved) continue;
+
+						// Fall back to 3-opt reconnection
+						var nbs2 = neighbors[a2];
+						for (var t=0 ; t<nbs1.length && !moved ; t++) {
+							var x = nbs1[(start_k + t) % nbs1.length];
+							var px = pos[x];
+							if (px <= i + 1 || px >= n - 1) continue;
+							// Mode 4: S0 + rev(S1) + rev(S2) + S3
+							var j = px;
+							var b2 = path[j + 1];
+							for (var r=0 ; r<nbs2.length ; r++) {
+								var k = pos[nbs2[r]];
+								if (k > j && k < n - 1 && is_adj(b2, path[k + 1])) {
+									apply_3opt(i, j, k, 4);
+									moves++;
+									moved = true;
+									break;
+								}
+							}
+							if (moved) break;
+							// Mode 1 & 2: S0 + S2 + S1 + S3 / S0 + S2 + rev(S1) + S3
+							j = px - 1;
+							if (j > i) {
+								var b1 = path[j];
+								for (var r=0 ; r<nbs2.length ; r++) {
+									var k = pos[nbs2[r]];
+									if (k > j && k < n - 1 && is_adj(b1, path[k + 1])) {
+										apply_3opt(i, j, k, 1);
+										moves++;
+										moved = true;
+										break;
+									}
+								}
+								if (moved) break;
+								for (var r=0 ; r<nbs2.length ; r++) {
+									var k = pos[nbs2[r]] - 1;
+									if (k > j && k < n - 1 && is_adj(b1, path[k])) {
+										apply_3opt(i, j, k, 2);
+										moves++;
+										moved = true;
+										break;
+									}
+								}
+								if (moved) break;
+							}
+							// Mode 3: S0 + rev(S2) + S1 + S3
+							var k = px;
+							var c2 = path[k + 1];
+							for (var r=0 ; r<nbs2.length ; r++) {
+								var j3 = pos[nbs2[r]] - 1;
+								if (j3 > i && j3 < k && is_adj(path[j3], c2)) {
+									apply_3opt(i, j3, k, 3);
+									moves++;
+									moved = true;
+									break;
+								}
+							}
+						}
+					}
 				}
 
 				var path = null;
-				var max_steps = 20 * n + 1000;
-				var stall_limit = 4 * Math.ceil(Math.sqrt(n));
-				for (var tries=0 ; tries<100 && !path ; tries++) {
-					path = attempt(max_steps, stall_limit);
+				var base_stall = Math.max(24, Math.ceil(3 * Math.sqrt(n)));
+				var max_tries = 100;
+				for (var tries=0 ; tries<max_tries && !path ; tries++) {
+					var mult = luby(tries + 1);
+					var stall_limit = base_stall * mult;
+					var max_steps = Math.max(2 * n, 300) + stall_limit * 4;
+					var noise = (tries % 3 == 0) ? 0.5 : ((tries % 3 == 1) ? 0.9 : 1.5);
+					path = attempt(max_steps, stall_limit, noise);
 					if (path === false) {
 						throw "No single path can pass through every cell of this maze.  Try a different size or style.";
 					}
@@ -1173,6 +1691,8 @@
 				if (!path) {
 					throw "Gave up looking for a unicursal maze.  Try a smaller size.";
 				}
+
+				mix_path(path);
 
 				// Open up the walls along the path
 				cells[s].depth = 0;
@@ -1201,6 +1721,7 @@
 			// for a square maze), 9x6 works sometimes,  but 11x7
 			// essentially locks up.
 			Maze.maze_styles.unicursal = function() {
+				this.trim_dead_end_cells();
 
 				var end_cell = this.end_cell();
 				var max_depth = this.cells.length-1;
@@ -2349,13 +2870,6 @@
 					'algo': Maze.maze_styles.drunk_walk
 				}
 			};
-
-			// To ease the face-finding algorithm, we can sort the walls at
-			// each point in order of angle.
-
-
-
-
 
 			//////////////////////////////////////////////////////////////
 			//                                                          //
