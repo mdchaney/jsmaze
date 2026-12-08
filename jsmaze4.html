@@ -13,23 +13,23 @@
 			div#form { width: 100vw; min-height: 50px; position: relative; }
 			h1 { display: inline-block; margin: 0; margin-right: 2rem; }
 
-			svg { width: 100%; height: 100%; }
-			svg rect { stroke: #00f; stroke-width: 1; }
+			svg { width: 100%; height: 100%; display: block; }
+			svg rect { stroke: #00f; stroke-width: 1; vector-effect: non-scaling-stroke; }
 
-			svg polygon.depth-map { stroke-width: 1; }
+			svg polygon.depth-map { stroke-width: 1; vector-effect: non-scaling-stroke; }
 			/* depth map inserted here */
 
-			svg line.wall { stroke: white; stroke-width: 1; }
+			svg line.wall { stroke: white; stroke-width: 1; vector-effect: non-scaling-stroke; }
 			svg line.wall.open { opacity: 0.0; }
 
-			svg line.edge { stroke: #fff; stroke-width: 1; opacity: 0.0; z-index: 1; }
+			svg line.edge { stroke: #fff; stroke-width: 1; opacity: 0.0; vector-effect: non-scaling-stroke; }
 			svg line.edge.open { stroke-width: 2; }
 			svg line.edge.closed { stroke-width: 1; stroke-dasharray: 4 1; }
 
 			svg.plain line.edge { stroke: #0800ff; }
-			svg.plain line.closed { stroke: #0800ff; }
+			svg.plain line.edge.closed { stroke: #0800ff; }
 
-			svg circle.cell-center { stroke: #ff0008; stroke-width: 1; opacity: 0.0; z-index: 2; }
+			svg circle.cell-center { fill: none; stroke: #ff0008; stroke-width: 1; opacity: 0.0; vector-effect: non-scaling-stroke; }
 
 			svg.plain { background: white; }
 			svg.plain line.wall { stroke: black; }
@@ -41,11 +41,9 @@
 			svg.show-sets-2 line.set-0 { stroke: #0f0; }
 			svg.show-sets-2 line.set-1 { stroke: #f00; }
 
-			svg.show-sets-3 line.set-0 { stroke: #000; }
 			svg.show-sets-3 line.set-1 { opacity: 0.0; }
 
 			svg.show-sets-4 line.set-0 { opacity: 0.0; }
-			svg.show-sets-4 line.set-1 { stroke: #000; }
 
 			svg.show-sets-5 line.wall.open { opacity: 1.0; }
 
@@ -56,14 +54,10 @@
 
 			svg.no-depth polygon.depth-map { opacity: 0.0; }
 			svg.no-depth rect#bg { fill: blue; }
-			svg.plain rect#bg { fill: white; background: white; }
+			svg.plain rect#bg { fill: white; stroke: none; }
 
-			svg polyline#solution { fill: none; stroke-width: 2; }
-			svg polyline#solution { stroke: #ff0; z-index: 5; }
-
+			svg polyline#solution { fill: none; stroke: #ff0; stroke-width: 2; opacity: 0.0; vector-effect: non-scaling-stroke; }
 			svg.plain polyline#solution { stroke: #f0f; }
-
-			svg polyline#solution { opacity: 0.0; }
 			svg.show-solution polyline#solution { opacity: 1.0; }
 		</style>
 		<script>
@@ -2826,6 +2820,31 @@
 			//                                                          //
 			//////////////////////////////////////////////////////////////
 
+			// Compute the coordinate bounding box for a maze's walls,
+			// with a small proportional margin for the SVG viewBox.
+			const maze_bounds = maze => {
+				let min_x = Infinity, max_x = -Infinity;
+				let min_y = Infinity, max_y = -Infinity;
+				for (const wall of maze.walls) {
+					for (const pt of wall.points) {
+						if (pt.x < min_x) min_x = pt.x;
+						if (pt.x > max_x) max_x = pt.x;
+						if (pt.y < min_y) min_y = pt.y;
+						if (pt.y > max_y) max_y = pt.y;
+					}
+				}
+				const w = max_x - min_x || 1;
+				const h = max_y - min_y || 1;
+				const pad = Math.max(w, h) * 0.04;
+				return {
+					x: min_x - pad,
+					y: min_y - pad,
+					width: w + 2 * pad,
+					height: h + 2 * pad,
+					dot_r: Math.max(w, h) * 0.003
+				};
+			};
+
 			// Clear an existing svg element
 			const destroy_svg_element = div_id => {
 				const container_div = document.getElementById(div_id);
@@ -2833,48 +2852,25 @@
 				svgs.forEach(svg => container_div.removeChild(svg));
 			};
 
-			// Creates an svg element inside a container div
-			const create_svg_element = div_id => {
+			// Creates an svg element inside a container div with a viewBox
+			// matching the maze coordinates so aspect ratio is preserved
+			// and resizing works automatically.
+			const create_svg_element = (div_id, bounds) => {
 				const container_div = document.getElementById(div_id);
 				const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-				svg.setAttribute("version", "1.2");
-				svg.setAttribute("baseProfile", "tiny");
+				svg.setAttribute("xmlns", "http://www.w3.org/2000/svg");
 				svg.setAttribute("width", "100%");
 				svg.setAttribute("height", "100%");
-				//svg.setAttribute("viewBox", "-1.02 -1.02 2.04 2.04");
+				svg.setAttribute("viewBox", `${bounds.x} ${bounds.y} ${bounds.width} ${bounds.height}`);
+				svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
 				const style = document.createElementNS("http://www.w3.org/2000/svg", "style");
 				svg.appendChild(style);
 				container_div.appendChild(svg);
 				return svg;
 			};
 
-			// Get the svg
-			const find_svg = div_id => {
-				const container_div = document.getElementById(div_id);
-				return container_div.getElementsByTagName('svg')[0];
-			};
-
-			// Find a reference to the svg's stylesheet
-			const svg_find_stylesheet = svg => svg.getElementsByTagName('style')[0];
-
-			// Get the svg's width.  The issue here is that on Firefox the
-			// svg's offsetWidth is undefined, so I need to instead get the
-			// parent's offsetWidth.
-			const svg_width = svg => svg.offsetWidth || svg.parentNode.offsetWidth;
-
-			// Get the height of the svg.
-			const svg_height = svg => svg.offsetHeight || svg.parentNode.offsetHeight;
-
-			// Given the number of cells and svg, compute a width for
-			// a single cell.
-			const xmult_for = (xsize, svg) => svg_width(svg) / (xsize + 2);
-
-			// Given the number of cells and svg, compute a height for
-			// a single cell.
-			const ymult_for = (ysize, svg) => svg_height(svg) / (ysize + 2);
-
 			// Draw the background for the maze
-			const draw_gradient_bg = (end_depth, max_depth, svg) => {
+			const draw_gradient_bg = (end_depth, max_depth, bounds, svg) => {
 				const defs = document.createElementNS("http://www.w3.org/2000/svg", "defs");
 				defs.setAttribute('id', 'svgdefs');
 				svg.appendChild(defs);
@@ -2893,17 +2889,18 @@
 				stop1.setAttribute('stop-color', 'rgb(0,0,255)');
 				lg.appendChild(stop1);
 
+				const end_ratio = max_depth > 0 ? end_depth / max_depth : 0;
 				const stop2 = document.createElementNS("http://www.w3.org/2000/svg", "stop");
 				stop2.setAttribute('id', 'stop2');
 				stop2.setAttribute('offset', '100%');
-				stop2.setAttribute('stop-color', `rgb(0,0,${255 - Math.floor((end_depth / max_depth) * 255)})`);
+				stop2.setAttribute('stop-color', `rgb(0,0,${255 - Math.floor(end_ratio * 255)})`);
 				lg.appendChild(stop2);
 
 				const r = document.createElementNS("http://www.w3.org/2000/svg", "rect");
-				r.setAttribute("x", 0);
-				r.setAttribute("y", 0);
-				r.setAttribute("width", svg_width(svg));
-				r.setAttribute("height", svg_height(svg));
+				r.setAttribute("x", bounds.x);
+				r.setAttribute("y", bounds.y);
+				r.setAttribute("width", bounds.width);
+				r.setAttribute("height", bounds.height);
 				r.setAttribute("fill", 'url(#svgbg)');
 				r.setAttribute("id", "bg");
 				svg.appendChild(r);
@@ -2911,115 +2908,79 @@
 
 			// Draws the cells shaded according to depth, with
 			// light blue being "shallow" and black being "deep"
-			const draw_cell_depths = (cells, xsize, ysize, max_depth, svg) => {
-				const xmult = xmult_for(xsize, svg);
-				const ymult = ymult_for(ysize, svg);
+			const draw_cell_depths = (cells, max_depth, svg) => {
+				const frag = document.createDocumentFragment();
 				for (const cell of cells) {
-					const points_list = cell.vertices().map(point =>
-						`${Math.floor(point.x * xmult + xmult)},${Math.floor(point.y * ymult + ymult)}`);
-					const eight_bit_depth = 255 - Math.floor((cell.depth / max_depth) * 255);
+					const points_list = cell.vertices().map(point => `${point.x},${point.y}`);
+					const depth_ratio = max_depth > 0 ? cell.depth / max_depth : 0;
+					const eight_bit_depth = 255 - Math.floor(depth_ratio * 255);
 					const p = document.createElementNS("http://www.w3.org/2000/svg", "polygon");
 					p.setAttribute("points", points_list.join(" "));
 					p.setAttribute("class", `depth-map depth-${eight_bit_depth}`);
-					svg.appendChild(p);
+					frag.appendChild(p);
 				}
+				svg.appendChild(frag);
 			};
 
 			// Draws a set of walls on an svg
-			const draw_walls = (walls, xsize, ysize, svg) => {
-				const xmult = xmult_for(xsize, svg);
-				const ymult = ymult_for(ysize, svg);
-				walls.forEach(wall => {
+			const draw_walls = (walls, svg) => {
+				const frag = document.createDocumentFragment();
+				for (const wall of walls) {
 					const l = document.createElementNS("http://www.w3.org/2000/svg", "line");
-					l.setAttribute("x1", wall.points[0].x * xmult + xmult);
-					l.setAttribute("y1", wall.points[0].y * ymult + ymult);
-					l.setAttribute("x2", wall.points[1].x * xmult + xmult);
-					l.setAttribute("y2", wall.points[1].y * ymult + ymult);
+					l.setAttribute("x1", wall.points[0].x);
+					l.setAttribute("y1", wall.points[0].y);
+					l.setAttribute("x2", wall.points[1].x);
+					l.setAttribute("y2", wall.points[1].y);
 					const set_class = `set-${wall.set}`;
 					l.setAttribute("class", `${wall.is_open() ? "open" : "closed"} wall ${set_class}`);
-					svg.appendChild(l);
-				});
-			};
-
-			// Just draw a "point"
-			const draw_point = (x, y, color, xsize, ysize, svg) => {
-				const xmult = xmult_for(xsize, svg);
-				const ymult = ymult_for(ysize, svg);
-				const c = document.createElementNS("http://www.w3.org/2000/svg", "circle");
-				c.setAttribute("cx", x * xmult + xmult);
-				c.setAttribute("cy", y * ymult + ymult);
-				c.setAttribute("r", 2);
-				c.setAttribute("stroke", color);
-				c.setAttribute("stroke-width", "1");
-				c.setAttribute("class", "point");
-				svg.appendChild(c);
-			};
-
-			// This code is useful for debugging the face-finding
-			// algorithm.  It puts a red dot in the middle of every
-			// face.
-			const show_cell_centers = (cells, xsize, ysize, svg) => {
-				const xmult = xmult_for(xsize, svg);
-				const ymult = ymult_for(ysize, svg);
-				for (const cell of cells) {
-					const center = cell.center();
-					const c = document.createElementNS("http://www.w3.org/2000/svg", "circle");
-					c.setAttribute("cx", center.x * xmult + xmult);
-					c.setAttribute("cy", center.y * ymult + ymult);
-					c.setAttribute("r", 2);
-					c.classList.add('cell-center');
-					svg.appendChild(c);
+					frag.appendChild(l);
 				}
+				svg.appendChild(frag);
 			};
 
-			const show_edges = (walls, xsize, ysize, svg) => {
-				const xmult = xmult_for(xsize, svg);
-				const ymult = ymult_for(ysize, svg);
+			// Lazily builds the cell-center/edge graph overlay when Wall Sets
+			// mode 6 is viewed, keeping normal renders lightweight.
+			const draw_maze_graph = (cells, walls, bounds, svg) => {
+				const group = document.createElementNS("http://www.w3.org/2000/svg", "g");
+				group.setAttribute("id", "maze-graph");
+				const centers = new Map();
+				for (const cell of cells) {
+					centers.set(cell, cell.center());
+				}
+				const frag = document.createDocumentFragment();
 				for (const wall of walls) {
-					// The ends will be the center of each cell
 					if (wall.cells[0] && wall.cells[1]) {
-						const center1 = wall.cells[0].center();
-						const center2 = wall.cells[1].center();
+						const center1 = centers.get(wall.cells[0]);
+						const center2 = centers.get(wall.cells[1]);
 						const l = document.createElementNS("http://www.w3.org/2000/svg", "line");
-						l.setAttribute("x1", center1.x * xmult + xmult);
-						l.setAttribute("y1", center1.y * ymult + ymult);
-						l.setAttribute("x2", center2.x * xmult + xmult);
-						l.setAttribute("y2", center2.y * ymult + ymult);
-						l.classList.add('edge');
-						l.classList.add(wall.is_open() ? 'open' : 'closed');
-						svg.appendChild(l);
+						l.setAttribute("x1", center1.x);
+						l.setAttribute("y1", center1.y);
+						l.setAttribute("x2", center2.x);
+						l.setAttribute("y2", center2.y);
+						l.setAttribute("class", `edge ${wall.is_open() ? 'open' : 'closed'}`);
+						frag.appendChild(l);
 					}
 				}
-			};
-
-			const draw_maze_graph = (cells, walls, xsize, ysize, svg) => {
-				show_edges(walls, xsize, ysize, svg);
-				show_cell_centers(cells, xsize, ysize, svg);
-			};
-
-			// This code is useful for debugging - it shows a red dot over
-			// the start and end points.
-			const show_start_and_end_points = (maze, xsize, ysize, svg) => {
-				const xmult = xmult_for(xsize, svg);
-				const ymult = ymult_for(ysize, svg);
-				for (const [point, class_name] of [[maze.end_point, "end-point"], [maze.start_point, "start-point"]]) {
+				for (const center of centers.values()) {
 					const c = document.createElementNS("http://www.w3.org/2000/svg", "circle");
-					c.setAttribute("cx", point.x * xmult + xmult);
-					c.setAttribute("cy", point.y * ymult + ymult);
-					c.setAttribute("r", 2);
-					c.setAttribute("stroke", "#ff0008");
-					c.setAttribute("stroke-width", "1");
-					c.setAttribute("class", class_name);
-					svg.appendChild(c);
+					c.setAttribute("cx", center.x);
+					c.setAttribute("cy", center.y);
+					c.setAttribute("r", bounds.dot_r);
+					c.setAttribute("class", "cell-center");
+					frag.appendChild(c);
+				}
+				group.appendChild(frag);
+				const solution = svg.querySelector('#solution');
+				if (solution) {
+					svg.insertBefore(group, solution);
+				} else {
+					svg.appendChild(group);
 				}
 			};
 
 			// Draw the solution to the maze, starting at the end wall and
 			// tracing back to the starting wall.
-			const show_maze_solution = (maze, xsize, ysize, svg) => {
-				const xmult = xmult_for(xsize, svg);
-				const ymult = ymult_for(ysize, svg);
-
+			const show_maze_solution = (maze, svg) => {
 				const points = [];
 
 				// First, draw from the center of the end wall to the center
@@ -3034,20 +2995,16 @@
 
 				let current_cell = end_cell;
 
-				do {
+				while (current_cell !== start_cell) {
 					points.push(current_cell.center());
 					points.push(current_cell.entry_wall.center());
 					current_cell = current_cell.entry_wall.neighbor(current_cell);
-				} while (current_cell !== start_cell);
+				}
 
 				points.push(start_cell.center());
 				points.push(start_wall_center);
 
-				const points_xy = points.map(point => 
-					`${point.x * xmult + xmult},${point.y * ymult + ymult}`
-				);
-
-				const points_str = points_xy.join(' ');
+				const points_str = points.map(point => `${point.x},${point.y}`).join(' ');
 
 				const pl = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
 				pl.setAttribute("points", points_str);
@@ -3082,6 +3039,26 @@
 
 			let maze_style_selector, maze_algorithm_selector, x_size_input;
 			let y_size_input, show_solution_input, plain_input, show_depth_input;
+			let current_maze = null;
+			let current_bounds = null;
+
+			const ensure_maze_graph = svg => {
+				if (!svg || !current_maze || svg.querySelector('#maze-graph')) return;
+				draw_maze_graph(current_maze.cells, current_maze.walls, current_bounds, svg);
+			};
+
+			// Render an already-generated maze into the SVG container
+			const render_maze = maze => {
+				current_maze = maze;
+				current_bounds = maze_bounds(maze);
+				destroy_svg_element("svg-container");
+				const svg = create_svg_element("svg-container", current_bounds);
+				draw_gradient_bg(maze.end_depth, maze.max_depth, current_bounds, svg);
+				draw_cell_depths(maze.cells, maze.max_depth, svg);
+				draw_walls(maze.walls, svg);
+				show_maze_solution(maze, svg);
+				set_svg_classes();
+			};
 
 			// Actually makes the maze
 			const make_a_maze = () => {
@@ -3092,17 +3069,7 @@
 					alert(e.message || e);
 					return;
 				}
-
-				// With the maze created, we'll display it
-				destroy_svg_element("svg-container");
-				const svg = create_svg_element("svg-container");
-				draw_gradient_bg(maze.end_depth, maze.max_depth, svg);
-				draw_cell_depths(maze.cells, maze.xsize, maze.ysize, maze.max_depth, svg);
-				draw_walls(maze.walls, maze.xsize, maze.ysize, svg);
-				draw_maze_graph(maze.cells, maze.walls, maze.xsize, maze.ysize, svg);
-				show_maze_solution(maze, maze.xsize, maze.ysize, svg);
-				//show_start_and_end_points(maze, maze.xsize, maze.ysize, svg);
-				set_svg_classes();
+				render_maze(maze);
 			};
 
 			const set_up_form = () => {
@@ -3160,11 +3127,8 @@
 
 			const set_svg_classes = () => {
 				const svg = document.querySelector('div#svg-container svg');
-				if (show_solution) {
-					svg.classList.add('show-solution');
-				} else {
-					svg.classList.remove('show-solution');
-				}
+				if (!svg) return;
+				svg.classList.toggle('show-solution', !!show_solution);
 				if (plain) {
 					svg.classList.add('plain');
 					show_depth_input.disabled = true;
@@ -3176,10 +3140,12 @@
 					svg.classList.remove('plain');
 					show_depth_input.disabled = false;
 				}
-				if (show_depth) {
-					svg.classList.remove('no-depth');
-				} else {
-					svg.classList.add('no-depth');
+				svg.classList.toggle('no-depth', !show_depth);
+				for (let k = 0; k <= 6; k++) {
+					svg.classList.toggle(`show-sets-${k}`, set_0_state === k);
+				}
+				if (set_0_state === 6) {
+					ensure_maze_graph(svg);
 				}
 			};
 
@@ -3200,21 +3166,16 @@
 
 			const toggle_set_0 = () => {
 				// set_0_state is one of:
-				// 0 - normal, walls are red
-				// 1 - set 0 is green, set 1 is red
-				// 2 - set 0 is red, set 1 is green
-				// 3 - set 0 is invisible
-				// 4 - set 1 is invisible
+				// 0 - normal walls
+				// 1 - set 0 is red, set 1 is green
+				// 2 - set 0 is green, set 1 is red
+				// 3 - set 1 is invisible (only set 0 shown)
+				// 4 - set 0 is invisible (only set 1 shown)
 				// 5 - all walls visible, including open
 				// 6 - maze as a graph
 
 				set_0_state = (set_0_state + 1) % 7;
-
-				const svg = document.querySelector('div#svg-container svg');
-
-				for (let k = 0; k <= 6; k++) {
-					svg.classList.toggle(`show-sets-${k}`, set_0_state === k);
-				}
+				set_svg_classes();
 			};
 
 			add_body_onload(set_up_form);
@@ -3244,9 +3205,6 @@
 			</div>
 
 			<div id="svg-container"></div>
-
-			<script>
-				</script>
 
 		</div>
 	</body>
