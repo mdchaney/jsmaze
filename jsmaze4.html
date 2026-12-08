@@ -494,7 +494,7 @@
 					// TODO: figure out a more efficient way to do this
 					for (const point of this.points) {
 						const faces = point.find_faces();
-						this.cells = this.cells.concat(faces);
+						this.cells.push(...faces);
 					}
 					// If a tiling produces isolated tip cells (such as
 					// penrose-star at 4 iterations, where five outer rhombi
@@ -696,6 +696,7 @@
 				trim_dead_end_cells() {
 					const start_cell = this.start_cell();
 					const end_cell = this.end_cell();
+					const dead_walls = new Set();
 					let changed = true;
 					while (changed) {
 						changed = false;
@@ -708,8 +709,7 @@
 									const ci = wall.cells.indexOf(cell);
 									if (ci >= 0) wall.cells.splice(ci, 1);
 									if (wall.cells.length === 0) {
-										const wi = this.walls.indexOf(wall);
-										if (wi >= 0) this.walls.splice(wi, 1);
+										dead_walls.add(wall);
 										for (const pt of wall.points) {
 											const pwi = pt.walls.indexOf(wall);
 											if (pwi >= 0) pt.walls.splice(pwi, 1);
@@ -719,6 +719,9 @@
 								changed = true;
 							}
 						}
+					}
+					if (dead_walls.size > 0) {
+						this.walls = this.walls.filter(w => !dead_walls.has(w));
 					}
 				}
 
@@ -745,27 +748,29 @@
 				}
 			}
 
-			// To create a maze, we need to move around until we're back to
-			// the original point.  There's enough information stored in
-			// each cell to perform this algorithm non-recursively in a
-			// while loop.
-			// If performed recursively, this algorithm is simple...
+			// Depth-first backtracker maze generator using an explicit
+			// stack so large mazes never overflow the call stack.
 			Maze.maze_styles.recursive = function() {
-				const recursive_maze = (cell, entry_wall, depth) => {
-					cell.depth = depth;
-					cell.entry_wall = entry_wall;
-					// Now, go through the surrounding cells and recurse
-					for (let k = 0; k < cell.perm.length; k++) {
-						const wall_num = cell.perm[k];
-						const neighbor = cell.walls[wall_num].neighbor(cell);
-						if (neighbor && !neighbor.visited()) {
-							cell.walls[wall_num].open();
-							recursive_maze(neighbor, cell.walls[wall_num], depth + 1);
-						}
+				const start = this.start_cell();
+				start.depth = 0;
+				start.entry_wall = null;
+				const stack = [[start, 0]];
+				while (stack.length > 0) {
+					const frame = stack[stack.length - 1];
+					const cell = frame[0];
+					if (frame[1] >= cell.perm.length) {
+						stack.pop();
+						continue;
 					}
-				};
-
-				recursive_maze(this.start_cell(), null, 0);
+					const wall = cell.walls[cell.perm[frame[1]++]];
+					const neighbor = wall.neighbor(cell);
+					if (neighbor && !neighbor.visited()) {
+						wall.open();
+						neighbor.depth = cell.depth + 1;
+						neighbor.entry_wall = wall;
+						stack.push([neighbor, 0]);
+					}
+				}
 			};
 
 			// This is Prim's algorithm.  The idea is to start at a random
@@ -792,9 +797,11 @@
 				//const start = this.start_cell();
 
 				const frontier_cells = start.unvisited_neighbors();
+				const frontier_set = new Set(frontier_cells);
 
 				while (frontier_cells.length > 0) {
-					const next_cell = frontier_cells[Math.floor(Math.random() * frontier_cells.length)];
+					const idx = Math.floor(Math.random() * frontier_cells.length);
+					const next_cell = frontier_cells[idx];
 					// My reading of Prim's algorithm is that we always
 					// connect back to the first cell for which this was a
 					// frontier.  Oh well.  I'd rather just make it random.
@@ -825,13 +832,16 @@
 
 					connect_to_wall.open();
 
-					// Remove this cell from the frontier list
-					frontier_cells.splice(frontier_cells.indexOf(next_cell), 1);
+					// Remove this cell from the frontier list in O(1)
+					const last = frontier_cells.pop();
+					if (idx < frontier_cells.length) frontier_cells[idx] = last;
+					frontier_set.delete(next_cell);
 
 					// And add all unvisited neighbors to the frontier list
 					// (if they're not already there)
 					for (const neighbor of unvisited_neighbors) {
-						if (!frontier_cells.includes(neighbor)) {
+						if (!frontier_set.has(neighbor)) {
+							frontier_set.add(neighbor);
 							frontier_cells.push(neighbor);
 						}
 					}
@@ -1750,54 +1760,66 @@
 			// it can see if it's touching "self" or "other".  It will
 			// connect to "other" and quit growing.
 			Maze.maze_styles.drunk_walk = function() {
-				const drunk_walk = (cell, entry_wall, serial, depth) => {
-					pieces_left--;
+				// Track unvisited cells in an array with O(1) swap-remove so
+				// picking the start of each new segment doesn't scan all cells.
+				const unvisited = [...this.cells];
+				const unvisited_pos = new Map();
+				for (let i = 0; i < unvisited.length; i++) {
+					unvisited_pos.set(unvisited[i], i);
+				}
+
+				const mark_visited = (cell, serial) => {
 					cell.serial = serial;
-					if (depth === 0) return false;
-					for (const wall_num of cell.perm) {
-						const wall = cell.walls[wall_num];
-						if (wall !== entry_wall && !wall.is_open()) {
-							const neighbor = wall.neighbor(cell);
-							if (neighbor) {
-								if (!neighbor.serial) {
-									wall.open();
-									if (!drunk_walk(neighbor, wall, serial, depth - 1)) return false;
-								} else if (neighbor.serial !== serial) {
-									wall.open();
-									return false;
-								}
-							}
+					const idx = unvisited_pos.get(cell);
+					if (idx !== undefined) {
+						const last = unvisited.pop();
+						if (idx < unvisited.length) {
+							unvisited[idx] = last;
+							unvisited_pos.set(last, idx);
 						}
+						unvisited_pos.delete(cell);
 					}
-					return true;
 				};
 
-				// Note that this is a scoped variable - the "drunk_walk"
-				// function refers to it.
-				let pieces_left = this.cells.length;
+				const drunk_walk = (start_cell, serial, max_depth) => {
+					mark_visited(start_cell, serial);
+					if (max_depth === 0) return;
+					const stack = [[start_cell, null, max_depth, 0]];
+					while (stack.length > 0) {
+						const frame = stack[stack.length - 1];
+						const [cell, entry_wall, depth] = frame;
+						if (frame[3] >= cell.perm.length) {
+							stack.pop();
+							continue;
+						}
+						const wall = cell.walls[cell.perm[frame[3]++]];
+						if (wall === entry_wall || wall.is_open()) continue;
+						const neighbor = wall.neighbor(cell);
+						if (!neighbor) continue;
+						if (!neighbor.serial) {
+							wall.open();
+							mark_visited(neighbor, serial);
+							if (depth - 1 === 0) return;
+							stack.push([neighbor, wall, depth - 1, 0]);
+						} else if (neighbor.serial !== serial) {
+							wall.open();
+							return;
+						}
+					}
+				};
 
-				// Note that this is declared here but the drunk_walk
-				// function has "serial" as an argument, also.
 				let serial = 1;
 
 				// Grow an initial segment starting at a random location.
 				// The length of the segment is up to 1/10th of the
 				// available cells + 5.
-				drunk_walk(this.cells[Math.floor(Math.random()*pieces_left)], null, serial++, Math.floor(Math.random()*pieces_left/10)+5);
+				const init_len = Math.floor(Math.random() * unvisited.length / 10) + 5;
+				drunk_walk(unvisited[Math.floor(Math.random() * unvisited.length)], serial++, init_len);
 
 				// Now, keep growing segments until we run out of pieces
-				while (pieces_left > 0) {
-					const next_start = Math.floor(Math.random() * pieces_left) + 1;
-					let empty_found = 0;
-					for (const cell of this.cells) {
-						if (!cell.serial) {
-							empty_found++;
-							if (empty_found >= next_start) {
-								drunk_walk(cell, null, serial++, 99999999);
-								break;
-							}
-						}
-					}
+				while (unvisited.length > 0) {
+					const start = unvisited[Math.floor(Math.random() * unvisited.length)];
+					drunk_walk(start, serial++, Infinity);
 				}
 
 				this.find_depth(this.start_cell(), null, 0);
