@@ -227,17 +227,12 @@
 				// Finds all faces attached to a point that aren't yet "found"
 				// and returns an array of Cells.  The "signed_area" makes sure
 				// that we only find faces that have walls/vertices in
-				// clockwise order.  The reason is that the algorithm will find
-				// the face from all of the outside walls.  The
-				// "safety_counter" can also make it fairly easy to ignore
-				// those, but ultimately the only real way to ignore it in all
-				// circumstances is to recognize that it'll have a negative
-				// "signed_area".
-				find_faces(max_face_size) {
+				// clockwise order (in screen coordinates), which ignores the
+				// counter-clockwise outer boundary loop.
+				find_faces() {
 					const ret_cells = [];
 					for (const wall of this.walls) {
 						if (!wall.traversed(this, wall.other_end(this))) {
-							let safety_counter = 0;
 							const walls = [];
 							let this_point = this;
 							let other_point;
@@ -249,9 +244,8 @@
 								signed_area += (this_point.x * other_point.y - other_point.x * this_point.y);
 								this_point = current_wall.traverse(this_point, other_point);
 								current_wall = this_point.next_cw_wall(current_wall);
-								safety_counter++;
 							} while (this_point !== this && current_wall);
-							if (walls.length <= max_face_size && signed_area > 0 && current_wall) {
+							if (signed_area > 0 && current_wall) {
 								ret_cells.push(new Cell(walls));
 							}
 						}
@@ -499,9 +493,14 @@
 					// out later.
 					// TODO: figure out a more efficient way to do this
 					for (const point of this.points) {
-						const faces = point.find_faces(this.base_style.max_face_size);
+						const faces = point.find_faces();
 						this.cells = this.cells.concat(faces);
 					}
+					// If a tiling produces isolated tip cells (such as
+					// penrose-star at 4 iterations, where five outer rhombi
+					// meet the rest only at a single vertex), discard them so
+					// the cell graph is connected.
+					this.keep_largest_component();
 					// At this point, we're ready to actually make a maze.  Get
 					// the start and end cells, then generate the maze.
 					this.start_wall = this.find_start_wall(this.points);
@@ -590,25 +589,34 @@
 
 				// Find the lower right ending wall
 				find_end_wall(points) {
+					const start_cell = this.start_wall ? this.start_cell() : null;
+					const is_candidate = wall => wall.cells.length === 1 && !wall.is_open();
+					const pick = pred => {
+						let fallback = null;
+						for (const wall of this.end_point.walls) {
+							if (is_candidate(wall) && pred(wall)) {
+								if (wall.cells[0] !== start_cell) return wall;
+								if (!fallback) fallback = wall;
+							}
+						}
+						return fallback;
+					};
 					// First, try to find one that's flat on the bottom
-					for (const wall of this.end_point.walls) {
-						if (wall.cells.length === 1 && !wall.is_open() && wall.other_end(this.end_point).y === this.end_point.y) {
-							return wall;
-						}
-					}
+					const flat = pick(wall => wall.other_end(this.end_point).y === this.end_point.y);
+					if (flat) return flat;
 					// If that doesn't work, try to find one that's at the lower right
-					for (const wall of this.end_point.walls) {
-						if (wall.cells.length === 1 && !wall.is_open() && wall.other_end(this.end_point).x >= this.end_point.x) {
-							return wall;
-						}
-					}
+					const lower_right = pick(wall => wall.other_end(this.end_point).x >= this.end_point.x);
+					if (lower_right) return lower_right;
 					// And if that doesn't work just grab one
+					let fallback = null;
 					for (let k = this.end_point.walls.length - 1; k >= 0; k--) {
 						const wall = this.end_point.walls[k];
-						if (wall.cells.length === 1 && !wall.is_open()) {
-							return wall;
+						if (is_candidate(wall)) {
+							if (wall.cells[0] !== start_cell) return wall;
+							if (!fallback) fallback = wall;
 						}
 					}
+					return fallback;
 				}
 
 				// Opens the corners - knocks down walls to create a start and
@@ -617,6 +625,68 @@
 					// open opposite corners
 					this.start_wall.open();
 					this.end_wall.open();
+				}
+
+				// If the cell graph has multiple connected components (for
+				// example, vertex-touching tip cells on penrose-star at 4
+				// iterations), keep only the largest component, remove the
+				// detached walls, and relocate start_point/end_point if
+				// either was on a removed cell.
+				keep_largest_component() {
+					if (this.cells.length === 0) return;
+					const seen = new Set();
+					let largest = [];
+					for (const cell of this.cells) {
+						if (seen.has(cell)) continue;
+						const comp = [];
+						const stack = [cell];
+						seen.add(cell);
+						while (stack.length > 0) {
+							const cur = stack.pop();
+							comp.push(cur);
+							for (const nb of cur.neighbors()) {
+								if (!seen.has(nb)) {
+									seen.add(nb);
+									stack.push(nb);
+								}
+							}
+						}
+						if (comp.length > largest.length) largest = comp;
+					}
+					if (largest.length === this.cells.length) return;
+
+					const keep = new Set(largest);
+					const dead_walls = new Set();
+					for (const cell of this.cells) {
+						if (keep.has(cell)) continue;
+						for (const wall of cell.walls) {
+							const ci = wall.cells.indexOf(cell);
+							if (ci >= 0) wall.cells.splice(ci, 1);
+							if (wall.cells.length === 0) {
+								dead_walls.add(wall);
+								for (const pt of wall.points) {
+									const pwi = pt.walls.indexOf(wall);
+									if (pwi >= 0) pt.walls.splice(pwi, 1);
+								}
+							}
+						}
+					}
+					this.cells = largest;
+					if (dead_walls.size > 0) {
+						this.walls = this.walls.filter(w => !dead_walls.has(w));
+					}
+
+					const has_exterior_wall = pt => pt && pt.walls.some(w => w.cells.length === 1 && !w.is_open());
+					if (!has_exterior_wall(this.start_point) || !has_exterior_wall(this.end_point)) {
+						const boundary_pts = this.points.filter(has_exterior_wall);
+						boundary_pts.sort((a, b) => a.x - b.x || a.y - b.y);
+						if (!has_exterior_wall(this.start_point)) {
+							this.start_point = boundary_pts[0];
+						}
+						if (!has_exterior_wall(this.end_point)) {
+							this.end_point = boundary_pts[boundary_pts.length - 1];
+						}
+					}
 				}
 
 				// Remove any non-endpoint cell with at most one neighboring
@@ -2397,6 +2467,10 @@
 			//
 			// The cells on each ring will be staggered from the next.
 			Maze.base_styles.round = function(ring_count,density,all_points,all_walls) {
+				// Ensure density is even so radial wall staggering wraps
+				// cleanly around each ring without leaving a narrow sliver.
+				if (density & 1) density++;
+
 				// points_tracker[ring][i] = point - this exists only as a tool to
 				// keep track of points for wall building.
 				const points_tracker = Array(ring_count+1);
@@ -2412,12 +2486,12 @@
 				const smallest_outer_length = 2.0 * ((inner_radius + 1) * radians / density);
 
 				for (let ring = inner_radius ; ring <= ring_count ; ring++) {
-					points_tracker[ring] = Array(density);
 					const this_outer_length = 2.0 * (ring * radians / density);
 					const splitting = (this_outer_length > smallest_outer_length * 2.0);
 					if (splitting) {
 						density *= 2;
 					}
+					points_tracker[ring] = Array(density);
 					for (let i=0 ; i < density ; i++) {
 						const theta = i * radians / density;
 						const x = ring * Math.cos(theta) + ring_count;
@@ -2627,7 +2701,6 @@
 					'min_ysize': 2,
 					'x_multiplier': 1,
 					'y_multiplier': 1,
-					'max_face_size': 4,
 					'algo': Maze.base_styles.square
 				},
 				'triangle': {
@@ -2635,7 +2708,6 @@
 					'min_ysize': 2,
 					'x_multiplier': 2,
 					'y_multiplier': 1,
-					'max_face_size': 3,
 					'algo': Maze.base_styles.triangle
 				},
 				'hexagonal': {
@@ -2643,7 +2715,6 @@
 					'min_ysize': 4,
 					'x_multiplier': 1,
 					'y_multiplier': 1,
-					'max_face_size': 6,
 					'algo': Maze.base_styles.hexagonal
 				},
 				'diamond': {
@@ -2651,7 +2722,6 @@
 					'min_ysize': 4,
 					'x_multiplier': 2,
 					'y_multiplier': 2,
-					'max_face_size': 4,
 					'algo': Maze.base_styles.diamond
 				},
 				'squaretriangles': {
@@ -2659,7 +2729,6 @@
 					'min_ysize': 4,
 					'x_multiplier': 2,
 					'y_multiplier': 2,
-					'max_face_size': 4,
 					'algo': Maze.base_styles.squaretriangles
 				},
 				'snubsquare': {
@@ -2667,7 +2736,6 @@
 					'min_ysize': 3,
 					'x_multiplier': 1,
 					'y_multiplier': 1,
-					'max_face_size': 4,
 					'algo': Maze.base_styles.snubsquare
 				},
 				'snubsquare2': {
@@ -2675,7 +2743,6 @@
 					'min_ysize': 2,
 					'x_multiplier': 1,
 					'y_multiplier': 1,
-					'max_face_size': 4,
 					'algo': Maze.base_styles.snubsquare2
 				},
 				'cairo': {
@@ -2683,15 +2750,13 @@
 					'min_ysize': 2,
 					'x_multiplier': 1,
 					'y_multiplier': 1,
-					'max_face_size': 5,
 					'algo': Maze.base_styles.cairo
 				},
 				'round': {
 					'min_xsize': 2,
-					'min_ysize': 2,
+					'min_ysize': 4,
 					'x_multiplier': 1,
 					'y_multiplier': 1,
-					'max_face_size': 20,
 					'algo': Maze.base_styles.round
 				},
 				'penrose-sun': {
@@ -2699,7 +2764,6 @@
 					'min_ysize': 2,
 					'x_multiplier': 1,
 					'y_multiplier': 1,
-					'max_face_size': 4,
 					'algo': Maze.base_styles.penrose_sun
 				},
 				'penrose-star': {
@@ -2707,7 +2771,6 @@
 					'min_ysize': 2,
 					'x_multiplier': 1,
 					'y_multiplier': 1,
-					'max_face_size': 4,
 					'algo': Maze.base_styles.penrose_star
 				}
 			};
