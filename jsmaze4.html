@@ -10,7 +10,8 @@
 			body { width: 100vw; height: 100vh; background: #ddd; }
 			div#wrap { width: 100vw; height: 100vh; margin: auto auto; }
 			div#svg-container { width: 100vw; height: calc(100vh - 50px); background: #fff; position: relative; }
-			div#form { width: 100vw; min-height: 50px; position: relative; }
+			form#form { width: 100vw; min-height: 50px; position: relative; }
+			#status { margin-left: 0.75rem; font-family: sans-serif; font-size: 0.9rem; color: #333; }
 			h1 { display: inline-block; margin: 0; margin-right: 2rem; }
 
 			svg { width: 100%; height: 100%; display: block; }
@@ -97,6 +98,30 @@
 
 			const my_uri_decoder = v => decodeURIComponent(v.replace(/\+/g,'%20'));
 
+			const parse_bool_arg = val => {
+				if (val === undefined || val === null || val === false) return false;
+				if (val === true) return true;
+				const s = String(val).trim().toLowerCase();
+				return s !== '' && s !== '0' && s !== 'false' && s !== 'no' && s !== 'off';
+			};
+
+			// Seedable PRNG (Mulberry32) so mazes can be reproduced from a
+			// URL ?seed=... parameter while defaulting to Math.random().
+			const make_rng = seed => {
+				let a = seed >>> 0;
+				return () => {
+					a = (a + 0x6D2B79F5) >>> 0;
+					let t = Math.imul(a ^ (a >>> 15), 1 | a);
+					t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+					return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+				};
+			};
+
+			let rand = () => Math.random();
+			const set_rng_seed = seed => {
+				rand = (seed === null || seed === undefined) ? (() => Math.random()) : make_rng(seed);
+			};
+
 			// Easily add functions to run at load time
 			const add_body_onload = func => {
 				const old_body_onload = window.onload;
@@ -111,7 +136,7 @@
 			const random_perm = len => {
 				const orig = Array.from({length: len}, (_, i) => i);
 				for (let x = len - 1; x > 0; x--) {
-					const offset = Math.floor(Math.random() * (x + 1));
+					const offset = Math.floor(rand() * (x + 1));
 					if (offset !== x) {
 						[orig[offset], orig[x]] = [orig[x], orig[offset]];
 					}
@@ -444,7 +469,7 @@
 				static base_styles = {};
 				static maze_styles = {};
 
-				constructor(xsize, ysize, base_style, maze_style) {
+				constructor(xsize, ysize, base_style, maze_style, { defer_generate = false } = {}) {
 					// General data and accessors
 					this.points = [];
 					this.walls = [];
@@ -499,7 +524,13 @@
 					// the start and end cells, then generate the maze.
 					this.start_wall = this.find_start_wall(this.points);
 					this.end_wall = this.find_end_wall(this.points);
-					this.maze_style.algo.call(this);
+					if (!defer_generate) {
+						this.maze_style.algo.call(this);
+						this._finalize();
+					}
+				}
+
+				_finalize() {
 					// Purely for aesthetics, open the corners
 					this.open_corners();
 					// And set the max depth and end depth, which are useful for
@@ -511,6 +542,31 @@
 					}
 					// Split the walls into two sets
 					this.set_wall_sets();
+				}
+
+				// Asynchronous generator entry point: yields periodically for
+				// algorithms that expose a `.steps` generator (such as
+				// unicursal_pruned) so the browser stays responsive and can
+				// cancel long searches.
+				static async create_async(xsize, ysize, base_style, maze_style, { on_progress, signal } = {}) {
+					const maze = new Maze(xsize, ysize, base_style, maze_style, { defer_generate: true });
+					if (maze.maze_style.steps) {
+						let last_yield = Date.now();
+						for (const progress of maze.maze_style.steps.call(maze)) {
+							if (signal && signal.cancelled) return null;
+							const now = Date.now();
+							if (now - last_yield >= 16) {
+								if (on_progress) on_progress(progress);
+								await new Promise(resolve => setTimeout(resolve, 0));
+								if (signal && signal.cancelled) return null;
+								last_yield = Date.now();
+							}
+						}
+					} else {
+						maze.maze_style.algo.call(maze);
+					}
+					maze._finalize();
+					return maze;
 				}
 
 				// Finds the depths of all cells given a starting point.  Make
@@ -787,14 +843,14 @@
 			Maze.maze_styles.prim = function() {
 
 				// Doing this officially, start at a random location
-				const start = this.cells[Math.floor(Math.random() * this.cells.length)];
+				const start = this.cells[Math.floor(rand() * this.cells.length)];
 				//const start = this.start_cell();
 
 				const frontier_cells = start.unvisited_neighbors();
 				const frontier_set = new Set(frontier_cells);
 
 				while (frontier_cells.length > 0) {
-					const idx = Math.floor(Math.random() * frontier_cells.length);
+					const idx = Math.floor(rand() * frontier_cells.length);
 					const next_cell = frontier_cells[idx];
 					// My reading of Prim's algorithm is that we always
 					// connect back to the first cell for which this was a
@@ -822,7 +878,7 @@
 					// will be the lucky neighbor to which we'll connect.
 					// Every frontier cell touches the maze, so there is
 					// always at least one visited neighbor.
-					const connect_to_wall = visited_neighbor_walls[Math.floor(Math.random() * visited_neighbor_walls.length)];
+					const connect_to_wall = visited_neighbor_walls[Math.floor(rand() * visited_neighbor_walls.length)];
 
 					connect_to_wall.open();
 
@@ -853,7 +909,7 @@
 			Maze.maze_styles.bacterial = function() {
 
 				// Doing this officially, start at a random location
-				const start = this.cells[Math.floor(Math.random() * this.cells.length)];
+				const start = this.cells[Math.floor(rand() * this.cells.length)];
 				//const start = this.start_cell();
 
 				const frontier_cells = [start];
@@ -882,7 +938,7 @@
 						} else {
 							// Choose one at random and move to it, and add it
 							// to the frontier list.
-							const [this_neighbor, this_wall] = unvisited_neighbor_walls[Math.floor(Math.random() * unvisited_neighbor_walls.length)];
+							const [this_neighbor, this_wall] = unvisited_neighbor_walls[Math.floor(rand() * unvisited_neighbor_walls.length)];
 							this_wall.open();
 							frontier_cells.push(this_neighbor);
 						}
@@ -932,7 +988,7 @@
 			//    random 2-opt subpath reversals and 3-opt reconnections
 			//    scramble away Warnsdorff boundary bias while keeping the
 			//    start and end cells fixed.
-			Maze.maze_styles.unicursal_pruned = function() {
+			function* unicursal_pruned_steps() {
 				this.trim_dead_end_cells();
 
 				const cells = this.cells;
@@ -1451,7 +1507,7 @@
 						const eid = nes[k];
 						if (edge_state[eid] !== UNDECIDED) continue;
 						const u = nbs[k];
-						const score = (avail_deg[u] - req_deg[u]) + Math.random() * noise;
+						const score = (avail_deg[u] - req_deg[u]) + rand() * noise;
 						if (score < best_score) {
 							best_score = score;
 							best_eid = eid;
@@ -1625,10 +1681,10 @@
 					let moves = 0;
 
 					for (let it = 0 ; it < attempts && moves < max_moves ; it++) {
-						const i = Math.floor(Math.random() * (n - 2));
+						const i = Math.floor(rand() * (n - 2));
 						const a1 = path[i], a2 = path[i + 1];
 						const nbs1 = neighbors[a1];
-						const start_k = Math.floor(Math.random() * nbs1.length);
+						const start_k = Math.floor(rand() * nbs1.length);
 						let moved = false;
 
 						// Try 2-opt subpath reversal first
@@ -1725,6 +1781,9 @@
 					if (path === false) {
 						throw new Error("No single path can pass through every cell of this maze.  Try a different size or style.");
 					}
+					if (!path) {
+						yield { tries: tries + 1, max_tries };
+					}
 				}
 				if (!path) {
 					throw new Error("Gave up looking for a unicursal maze.  Try a smaller size.");
@@ -1739,11 +1798,15 @@
 					const from = path[i-1];
 					const to = path[i];
 					const walls = neighbor_walls[from][neighbors[from].indexOf(to)];
-					const wall = walls[Math.floor(Math.random() * walls.length)];
+					const wall = walls[Math.floor(rand() * walls.length)];
 					wall.open();
 					cells[to].depth = i;
 					cells[to].entry_wall = wall;
 				}
+			}
+
+			Maze.maze_styles.unicursal_pruned = function() {
+				for (const _ of unicursal_pruned_steps.call(this)) {}
 			};
 
 			// Create a maze using the drunk walk algorithm.  In this
@@ -1807,12 +1870,12 @@
 				// Grow an initial segment starting at a random location.
 				// The length of the segment is up to 1/10th of the
 				// available cells + 5.
-				const init_len = Math.floor(Math.random() * unvisited.length / 10) + 5;
-				drunk_walk(unvisited[Math.floor(Math.random() * unvisited.length)], serial++, init_len);
+				const init_len = Math.floor(rand() * unvisited.length / 10) + 5;
+				drunk_walk(unvisited[Math.floor(rand() * unvisited.length)], serial++, init_len);
 
 				// Now, keep growing segments until we run out of pieces
 				while (unvisited.length > 0) {
-					const start = unvisited[Math.floor(Math.random() * unvisited.length)];
+					const start = unvisited[Math.floor(rand() * unvisited.length)];
 					drunk_walk(start, serial++, Infinity);
 				}
 
@@ -2806,7 +2869,8 @@
 				},
 				'unicursal_pruned': {
 					'name': 'unicursal (pruned)',
-					'algo': Maze.maze_styles.unicursal_pruned
+					'algo': Maze.maze_styles.unicursal_pruned,
+					'steps': unicursal_pruned_steps
 				},
 				'drunk_walk': {
 					'name': 'drunk_walk',
@@ -3028,19 +3092,49 @@
 			// Leaving these as globals
 			const args = get_args();
 
-			let xsize = parseInt(args['xsize']) || 10;
-			let ysize = parseInt(args['ysize']) || 10;
+			let xsize = parseInt(args['xsize'], 10) || 10;
+			let ysize = parseInt(args['ysize'], 10) || 10;
 			let maze_style = args['style'] || 'square';
 			let maze_algorithm = args['algo'] || 'recursive';
-			let show_solution = args['solution'] || false;
-			let plain = args['plain'] || false;
-			let show_depth = args['depth'] || false;
-			let set_0_state = 0;
+			let show_solution = parse_bool_arg(args['solution']);
+			let plain = parse_bool_arg(args['plain']);
+			let show_depth = parse_bool_arg(args['depth']);
+			let set_0_state = ((parseInt(args['sets'], 10) || 0) % 7 + 7) % 7;
+			let current_seed = (args['seed'] !== undefined && args['seed'] !== '' && !Number.isNaN(Number(args['seed'])))
+				? (Number(args['seed']) >>> 0)
+				: null;
+			const initial_seed_arg = current_seed;
 
 			let maze_style_selector, maze_algorithm_selector, x_size_input;
-			let y_size_input, show_solution_input, plain_input, show_depth_input;
+			let y_size_input, seed_input, show_solution_input, plain_input, show_depth_input;
+			let cancel_button, status_el;
 			let current_maze = null;
 			let current_bounds = null;
+			let active_job = null;
+
+			const update_url = () => {
+				if (typeof history === 'undefined' || !history.replaceState) return;
+				const params = new URLSearchParams();
+				params.set('style', maze_style);
+				params.set('algo', maze_algorithm);
+				params.set('xsize', xsize);
+				params.set('ysize', ysize);
+				if (current_seed !== null) params.set('seed', current_seed);
+				if (show_solution) params.set('solution', '1');
+				if (plain) params.set('plain', '1');
+				if (show_depth) params.set('depth', '1');
+				if (set_0_state > 0) params.set('sets', set_0_state);
+				try {
+					history.replaceState(null, '', `?${params.toString()}`);
+				} catch {
+					// Ignore SecurityError on restricted origins
+				}
+			};
+
+			const set_status = (text, searching = false) => {
+				if (status_el) status_el.textContent = text;
+				if (cancel_button) cancel_button.style.display = searching ? '' : 'none';
+			};
 
 			const ensure_maze_graph = svg => {
 				if (!svg || !current_maze || svg.querySelector('#maze-graph')) return;
@@ -3060,16 +3154,88 @@
 				set_svg_classes();
 			};
 
-			// Actually makes the maze
-			const make_a_maze = () => {
+			// Actually makes the maze (non-blocking for long unicursal searches)
+			const make_a_maze = async () => {
+				if (active_job) active_job.cancelled = true;
+				const job = { cancelled: false };
+				active_job = job;
+
+				const seed_str = seed_input ? String(seed_input.value).trim() : '';
+				if (seed_str !== '' && !Number.isNaN(Number(seed_str))) {
+					current_seed = Number(seed_str) >>> 0;
+				} else if (current_seed === null || seed_input) {
+					current_seed = Math.floor(Math.random() * 0x100000000) >>> 0;
+				}
+				set_rng_seed(current_seed);
+				set_status('', false);
+
 				let maze;
 				try {
-					maze = new Maze(xsize, ysize, maze_style, maze_algorithm);
+					maze = await Maze.create_async(xsize, ysize, maze_style, maze_algorithm, {
+						signal: job,
+						on_progress: ({ tries, max_tries }) => {
+							set_status(`Searching… (try ${tries}/${max_tries})`, true);
+						}
+					});
 				} catch (e) {
-					alert(e.message || e);
+					if (!job.cancelled) {
+						set_status('', false);
+						alert(e.message || e);
+					}
+					return;
+				} finally {
+					if (active_job === job) active_job = null;
+				}
+
+				if (!maze || job.cancelled) {
+					set_status('', false);
 					return;
 				}
+
+				set_status('', false);
 				render_maze(maze);
+				update_url();
+			};
+
+			const cancel_maze = () => {
+				if (active_job) {
+					active_job.cancelled = true;
+					active_job = null;
+				}
+				set_status('Cancelled', false);
+			};
+
+			// Download the current SVG with its active CSS rules inlined
+			const export_svg = () => {
+				const svg = document.querySelector('div#svg-container svg');
+				if (!svg) return;
+				const clone = svg.cloneNode(true);
+				let style_el = clone.querySelector('style');
+				if (!style_el) {
+					style_el = document.createElementNS("http://www.w3.org/2000/svg", "style");
+					clone.insertBefore(style_el, clone.firstChild);
+				}
+				const css_lines = [];
+				for (const rule of style_sheet.cssRules) {
+					if (rule.selectorText && rule.selectorText.includes('svg')) {
+						css_lines.push(rule.cssText);
+					}
+				}
+				style_el.textContent = css_lines.join('\n');
+				if (set_0_state !== 6) {
+					const graph = clone.querySelector('#maze-graph');
+					if (graph) graph.remove();
+				}
+				const svg_str = '<?xml version="1.0" encoding="UTF-8"?>\n' + new XMLSerializer().serializeToString(clone);
+				const blob = new Blob([svg_str], { type: 'image/svg+xml;charset=utf-8' });
+				const url = URL.createObjectURL(blob);
+				const a = document.createElement('a');
+				a.href = url;
+				a.download = `maze-${maze_style}-${xsize}x${ysize}.svg`;
+				document.body.appendChild(a);
+				a.click();
+				document.body.removeChild(a);
+				URL.revokeObjectURL(url);
 			};
 
 			const set_up_form = () => {
@@ -3078,9 +3244,12 @@
 				maze_algorithm_selector = document.getElementById('maze-algorithm-selector');
 				x_size_input = document.getElementById('x-size-input');
 				y_size_input = document.getElementById('y-size-input');
+				seed_input = document.getElementById('seed-input');
 				show_solution_input = document.getElementById('show-solution-input');
 				plain_input = document.getElementById('plain-input');
 				show_depth_input = document.getElementById('show-depth-input');
+				cancel_button = document.getElementById('cancel-button');
+				status_el = document.getElementById('status');
 
 				for (const key in Maze.base_styles_info) {
 					const opt = document.createElement('option');
@@ -3099,6 +3268,7 @@
 				// Now set the defaults
 				x_size_input.value = xsize;
 				y_size_input.value = ysize;
+				if (initial_seed_arg !== null) seed_input.value = String(initial_seed_arg);
 				maze_style_selector.value = maze_style;
 				maze_algorithm_selector.value = maze_algorithm;
 				show_solution_input.checked = show_solution;
@@ -3106,16 +3276,21 @@
 				show_depth_input.checked = show_depth;
 
 				// Add event listeners
-				document.getElementById('go-button').addEventListener('click', new_maze);
+				document.getElementById('form').addEventListener('submit', e => {
+					e.preventDefault();
+					new_maze();
+				});
+				cancel_button.addEventListener('click', cancel_maze);
 				document.getElementById('set-0-button').addEventListener('click', toggle_set_0);
+				document.getElementById('export-button').addEventListener('click', export_svg);
 				show_solution_input.addEventListener('change', toggle_solution);
 				plain_input.addEventListener('change', toggle_plain);
 				show_depth_input.addEventListener('change', toggle_depth);
 			};
 
 			const new_maze = () => {
-				xsize = parseInt(x_size_input.value);
-				ysize = parseInt(y_size_input.value);
+				xsize = parseInt(x_size_input.value, 10);
+				ysize = parseInt(y_size_input.value, 10);
 				maze_style = maze_style_selector.value;
 				maze_algorithm = maze_algorithm_selector.value;
 				show_solution = show_solution_input.checked;
@@ -3152,16 +3327,19 @@
 			const toggle_solution = () => {
 				show_solution = show_solution_input.checked;
 				set_svg_classes();
+				update_url();
 			};
 
 			const toggle_plain = () => {
 				plain = plain_input.checked;
 				set_svg_classes();
+				update_url();
 			};
 
 			const toggle_depth = () => {
 				show_depth = show_depth_input.checked;
 				set_svg_classes();
+				update_url();
 			};
 
 			const toggle_set_0 = () => {
@@ -3176,6 +3354,7 @@
 
 				set_0_state = (set_0_state + 1) % 7;
 				set_svg_classes();
+				update_url();
 			};
 
 			add_body_onload(set_up_form);
@@ -3188,21 +3367,25 @@
 
 		<div id="wrap">
 
-			<div id="form">
+			<form id="form">
 				<h1>JavaScript Maze</h1>
 				<select id="maze-style-selector"></select>
 				<select id="maze-algorithm-selector"></select>
 				<input type="number" id="x-size-input" size="4" maxlength="4" step="1" style="width: 5em;" />
 				<input type="number" id="y-size-input" size="4" maxlength="4" step="1" style="width: 5em;" />
-				<input type="button" value="Go" id="go-button" />
-				<input type="button" value="Wall Sets" id="set-0-button" />
+				<input type="text" id="seed-input" placeholder="seed" title="Optional numeric seed (leave blank for random)" style="width: 6.5em;" />
+				<button type="submit" id="go-button">Go</button>
+				<button type="button" id="cancel-button" style="display: none;">Cancel</button>
+				<button type="button" id="set-0-button">Wall Sets</button>
+				<button type="button" id="export-button">Export SVG</button>
 				<input type="checkbox" id="show-solution-input" value="1" />
 				<label for="show-solution-input">Solution</label>
 				<input type="checkbox" id="plain-input" value="1" />
 				<label for="plain-input">Plain</label>
 				<input type="checkbox" id="show-depth-input" value="1" />
 				<label for="show-depth-input">Depth</label>
-			</div>
+				<span id="status"></span>
+			</form>
 
 			<div id="svg-container"></div>
 
